@@ -11,6 +11,7 @@ mod term;
 mod theme;
 mod tools;
 mod tui;
+mod update;
 mod web;
 
 use agent::{Agent, Mode};
@@ -32,6 +33,7 @@ const HELP: &str = "nib — a tiny coding agent
 
 USAGE:
     nib [OPTIONS] [PROMPT]
+    nib update            Update nib to the latest release
 
 OPTIONS:
     -p, --print           Run PROMPT non-interactively, print the answer, exit
@@ -40,7 +42,7 @@ OPTIONS:
     -c, --continue        Continue the most recent conversation in this directory
     -r, --resume          Pick a conversation to resume
         --auto-edit       Auto-approve file edits inside the project
-        --yolo            Never ask for permission (careful!)
+    -y, --yolo            Start in yolo mode: never ask for permission (careful!)
     -h, --help            Show this help
     -V, --version         Show the version
 
@@ -83,7 +85,7 @@ fn parse_args() -> Args {
             "-e" | "--effort" => a.effort = it.next(),
             "-c" | "--continue" => a.cont = true,
             "-r" | "--resume" => a.resume = true,
-            "--yolo" | "--dangerously-skip-permissions" => a.mode = Some(Mode::Yolo),
+            "-y" | "--yolo" | "--dangerously-skip-permissions" => a.mode = Some(Mode::Yolo),
             "--auto-edit" => a.mode = Some(Mode::Edits),
             s if s.starts_with('-') && s.len() > 1 => {
                 eprintln!("unknown option {s} (try --help)");
@@ -92,13 +94,35 @@ fn parse_args() -> Args {
             _ => words.push(x),
         }
     }
+    if words.len() == 1 && words[0] == "update" {
+        std::process::exit(self_update());
+    }
     if !words.is_empty() {
         a.prompt = Some(words.join(" "));
     }
     a
 }
 
+/// `nib update`
+fn self_update() -> i32 {
+    match update::run(&mut |s| term::note(&s)) {
+        Ok(Some(tag)) => {
+            println!("Updated nib {} → {tag}.", update::VERSION);
+            0
+        }
+        Ok(None) => {
+            println!("nib {} is the latest version.", update::VERSION);
+            0
+        }
+        Err(e) => {
+            term::error(&format!("update failed: {e}"));
+            1
+        }
+    }
+}
+
 fn main() {
+    update::cleanup();
     let args = parse_args();
     let _ = ctrlc::set_handler(|| INTERRUPT.store(true, Ordering::Relaxed));
     let cfg = match Config::load() {
@@ -209,6 +233,15 @@ fn main() {
     // Interactive: the agent runs on its own thread and talks to the TUI over channels.
     let (ev_tx, ev_rx) = mpsc::channel();
     host.set_ui(Some(ev_tx.clone()));
+    if agent.cfg.update_check {
+        // once a day, quietly: is there a newer nib?
+        let tx = ev_tx.clone();
+        std::thread::spawn(move || {
+            if let Some(tag) = update::check_daily() {
+                let _ = tx.send(agent::Ev::Note(agent::Level::Info, format!("nib {tag} is out (you have {}) · /update to install it", update::VERSION)));
+            }
+        });
+    }
     agent.emit = Box::new(move |ev| {
         let _ = ev_tx.send(ev);
     });

@@ -111,6 +111,8 @@ pub struct Config {
     pub theme: Option<String>,
     /// Name the terminal tab after the conversation (with a spinner while working).
     pub terminal_title: bool,
+    /// Look for a newer nib once a day.
+    pub update_check: bool,
 }
 
 /// A key stored with /login (also used for search providers).
@@ -303,6 +305,7 @@ impl Config {
             searxng_url: s("searxng_url"),
             theme: s("theme"),
             terminal_title: raw.get("terminal_title").and_then(|v| v.as_bool()).unwrap_or(true),
+            update_check: raw.get("update_check").and_then(|v| v.as_bool()).unwrap_or(true),
             autocompact: match raw.get("autocompact") {
                 Some(Value::Bool(false)) => None,
                 Some(v) => v.as_f64().filter(|p| *p >= 10.0 && *p <= 99.0).map(|p| p / 100.0).or(Some(0.8)),

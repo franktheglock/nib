@@ -37,6 +37,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/reload", "reload extensions now (they also reload automatically when files change)"),
     ("/trust", "allow this project's .nib/ extensions to load and run"),
     ("/theme", "color theme: pick one, or design your own with nib"),
+    ("/update", "update nib to the latest release"),
     ("/thinking", "show/hide reasoning summaries"),
     ("/init", "create or improve AGENTS.md for this project"),
     ("/help", "commands and keys"),
@@ -338,7 +339,7 @@ impl Agent {
                 Some((s, Priced::Free)) if *s == self.spec() => "free".into(),
                 Some((s, Priced::Subscription(_))) if *s == self.spec() => {
                     if self.session.list_cost > 0.0 {
-                        format!("subscription · ≈{} pay-as-you-go", fmt_cost(self.session.list_cost))
+                        format!("subscription ≈{}", fmt_cost(self.session.list_cost))
                     } else {
                         "subscription".into()
                     }
@@ -1747,6 +1748,17 @@ impl Agent {
             "/extensions" | "/ext" => self.list_ext(),
             "/trust" => self.trust(arg),
             "/theme" => self.theme(arg),
+            "/update" => {
+                self.send(Ev::Busy(Some("updating".into())));
+                let mut steps = vec![];
+                let res = crate::update::run(&mut |s| steps.push(s));
+                self.send(Ev::Busy(None));
+                match res {
+                    Ok(Some(tag)) => self.note(Level::Info, format!("✓ Updated nib {} → {tag}. Restart nib to use it (your conversation resumes with nib -c).", crate::update::VERSION)),
+                    Ok(None) => self.note(Level::Info, format!("nib {} is the latest version.", crate::update::VERSION)),
+                    Err(e) => self.note(Level::Error, format!("update failed: {e}")),
+                }
+            }
             c if self.ext.command(&c[1..]).is_some() => self.run_ext_command(&c[1..], arg, line),
             c if host::get().command(&c[1..]).is_some() => self.run_host_command(&c[1..], arg),
             _ => self.note(Level::Error, format!("unknown command {cmd} (try /help)")),

@@ -21,6 +21,10 @@ irm https://nib.click/install.ps1 | iex
 Or download a build from [Releases](https://github.com/franktheglock/nib/releases), or build from source
 with `cargo install --git https://github.com/franktheglock/nib`.
 
+To update, run `nib update` (or `/update` inside nib). It downloads the latest release, checks it against the
+release's SHA-256 sums, and replaces the binary in place. nib also tells you once a day when a newer version
+is out (`"update_check": false` in `config.json` turns that off).
+
 Then set a key for any provider below (or `/login` inside nib, or `/connect` to a local server) and run `nib`
 in a project folder:
 
@@ -38,6 +42,8 @@ nib -p "explain main.rs"    one-shot, prints the answer (pipe-friendly; tool cha
 git diff | nib -p "review this"
 nib -c                      continue the last conversation here      nib -r   pick one
 nib -m openai:gpt-5         pick a model        --auto-edit / --yolo   permission modes
+nib -y                      start in yolo mode (never asks)
+nib update                  update to the latest release
 ```
 
 `nib` opens a full-screen TUI: a scrolling transcript, a multi-line input box, and a status bar
@@ -148,7 +154,8 @@ at 8 MB of text, serialized straight into requests and session files without cop
 transcript keeps ~3 MB of scrollback). Static musl builds use mimalloc, which returns freed memory to the OS.
 
 **Permissions.** Reads and read-only shell commands (`ls`, `rg`, `git diff`, …) run without asking.
-Edits show a colored diff and ask `[y]es · [a]lways · [n]o` (or type what to do instead).
+Edits show a colored diff and ask `[y]es · [a]lways · [n]o · y[o]lo` (or type what to do instead). `o` allows
+this one and switches to yolo mode, so nothing asks again. Start in yolo mode with `nib -y` (`--yolo`).
 "Always" on a shell command allow-lists its prefix (e.g. `cargo build`) for the session.
 
 **Project instructions.** `AGENTS.md` (or `CLAUDE.md`) from the project root up to the git root, plus

@@ -1681,6 +1681,11 @@ impl App {
             match k.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => return self.answer(Some("y".into())),
                 KeyCode::Char('a') | KeyCode::Char('A') => return self.answer(Some("a".into())),
+                KeyCode::Char('o') | KeyCode::Char('O') => {
+                    // yolo from here on: allow this and stop asking
+                    self.mode.store(Mode::Yolo as u8, Ordering::Relaxed);
+                    return self.answer(Some("y".into()));
+                }
                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => return self.answer(Some("n".into())),
                 _ => {}
             }
@@ -2052,7 +2057,9 @@ impl App {
                 Span::styled("[a]", k),
                 Span::raw(format!(" {always}  ")),
                 Span::styled("[n]", k),
-                Span::raw(" no"),
+                Span::raw(" no  "),
+                Span::styled("[o]", k),
+                Span::raw(" yolo mode"),
             ])
         } else if self.busy.is_some() && !self.working_visible {
             Line::default()
