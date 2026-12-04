@@ -1,0 +1,11 @@
+// The nib.click website: static files from site/, served by Cloudflare. Deploy: npx wrangler deploy
+{
+  "name": "nib",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  "assets": {
+    "directory": "site"
+  }
+  // Once nib.click is a zone in this Cloudflare account, add:
+  // "routes": [{ "pattern": "nib.click", "custom_domain": true }]
+}
