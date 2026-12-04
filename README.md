@@ -1,0 +1,202 @@
+# nib
+
+A tiny multi-provider coding agent for the terminal, built for a Raspberry Pi 3B.
+One static ~2.4 MB binary with no runtime dependencies; uses only a few MB of RAM.
+Works with Claude, GPT, Gemini, OpenRouter, xAI, Mistral, DeepSeek, Groq, llama.cpp and Ollama.
+
+**[nib.click](https://nib.click)**
+
+## Install
+
+```sh
+# Linux, macOS, Raspberry Pi
+curl -fsSL https://nib.click/install.sh | sh
+```
+
+```powershell
+# Windows (PowerShell). nib runs commands with Git Bash: install Git for Windows first.
+irm https://nib.click/install.ps1 | iex
+```
+
+Or download a build from [Releases](https://github.com/franktheglock/nib/releases), or build from source
+with `cargo install --git https://github.com/franktheglock/nib`.
+
+Then set a key for any provider below (or `/login` inside nib, or `/connect` to a local server) and run `nib`
+in a project folder:
+
+```sh
+export ANTHROPIC_API_KEY=sk-ant-...
+cd ~/some/project && nib
+```
+
+## Use
+
+```
+nib                         interactive session in the current directory
+nib "fix the failing test"  start with a prompt
+nib -p "explain main.rs"    one-shot, prints the answer (pipe-friendly; tool chatter goes to stderr)
+git diff | nib -p "review this"
+nib -c                      continue the last conversation here      nib -r   pick one
+nib -m openai:gpt-5         pick a model        --auto-edit / --yolo   permission modes
+```
+
+`nib` opens a full-screen TUI: a scrolling transcript, a multi-line input box, and a status bar
+(model · effort · permission mode · context used · cost). Type `/` for a command popup.
+
+| Key | |
+|---|---|
+| enter / shift+enter (alt+enter, ctrl+j, trailing `\`) | send / newline (shift+enter needs a terminal with the kitty keyboard protocol: kitty, WezTerm, Ghostty, foot, iTerm2…) |
+| esc or ctrl+c | interrupt the agent (kills running commands); ctrl+c twice on empty input quits, ctrl+d quits |
+| shift+tab | cycle permission mode ask → auto-edit → yolo (works mid-turn) |
+| ctrl+t | cycle thinking effort low → medium → high → xhigh → max (next request, even mid-turn) |
+| ↑ / ↓ | history (persists) · pgup/pgdn or mouse wheel scroll |
+| drag | select transcript text; it's copied to your clipboard on release (OSC 52: works over SSH in Windows Terminal, iTerm2, kitty, WezTerm, Ghostty, foot, Alacritty; tmux needs `set -g set-clipboard on`). Shift+drag uses the terminal's own selection instead |
+| ctrl+o | expand / collapse folded tool calls (or click the `▸ N tool calls` line) |
+| ctrl+l | redraw the screen |
+| tab | complete `/commands` and `@paths` |
+
+Shell commands show their last few lines of output live while they run. When the model moves on to
+its answer, a run of two or more tool calls folds into one `▸ 3 tool calls: bash ×2, edit_file` line.
+Commands run without a terminal, so anything that would prompt (git credentials, ssh, sudo) fails
+straight away instead of hanging.
+
+`@path` attaches a file, `!cmd` runs a shell command yourself and hands the output to the agent with
+your next message. You can keep typing while the agent works: a message reaches the model at its next step (right after the
+current tool call finishes), not after the whole turn. Commands typed meanwhile run when the turn ends.
+
+| Command | |
+|---|---|
+| `/connect host:port [name]` | add a llama.cpp / Ollama / LM Studio / vLLM server, then pick a model |
+| `/login [provider] [key]` | store an API key (validated; `~/.config/nib/credentials.json`, mode 600) · `/logout` |
+| `/model [provider:model]` | model picker (shows context size and which llama.cpp models are loaded), or switch directly |
+| `/effort`, `/mode` | pickers, or `/effort high`, `/mode yolo` |
+| `/power [watts] [$/kWh]` | local models: count electricity (`/power 350 0.15`, `/power off`) |
+| `/cost` | session cost, last request's tokens, and where the price came from |
+| `/compact [focus]` | summarize the conversation to free context |
+| `/autocompact [N\|off]` | auto-compact when the context is N% full (default 80); also runs mid-task during long tool loops |
+| `/search [provider]` | web search provider (picker), `/search searxng http://host:8888`, `/search off` |
+| `/extensions`, `/reload`, `/trust` | list your tools/commands/hooks/skills · reload now · allow this project's `.nib/` |
+| `/clear` (or `/new`), `/resume`, `/thinking`, `/init`, `/help`, `/exit` | |
+
+**Web search.** Claude models use Anthropic's built-in server-side search and fetch. Every other model
+gets nib's own `web_search` and `web_fetch` tools. `web_fetch` turns HTML into readable text and keeps links;
+long pages come in chunks. `/search` picks the provider, and `/login <provider>` stores its key:
+
+| Provider | Key | Notes |
+|---|---|---|
+| brave | `BRAVE_API_KEY` | Brave's own index |
+| tinyfish | `TINYFISH_API_KEY` | free up to 12k searches/day; with a key, `web_fetch` also retries pages that block plain requests or need JavaScript through TinyFetch |
+| tavily | `TAVILY_API_KEY` | built for agents, returns page extracts |
+| exa | `EXA_API_KEY` | neural search with page highlights |
+| perplexity | `PERPLEXITY_API_KEY` | Perplexity Search API |
+| serper | `SERPER_API_KEY` | Google results |
+| jina | `JINA_API_KEY` | Jina search |
+| searxng | none | your own instance (`/search searxng http://host:8888`; enable `json` under `search.formats`) |
+| duckduckgo | none | default when nothing else is set up; can be rate-limited |
+
+"auto" (the default) uses the first provider above that has a key, then SearXNG, then DuckDuckGo. Choosing
+a provider explicitly makes Claude use it too, instead of the built-in search.
+
+**Extending nib.** nib can extend itself (ask it: *"make yourself a tool that shows the CPU temperature"*),
+or you can write extensions yourself. They live in `~/.config/nib/`, or in a project's `.nib/` (loaded only
+after `/trust`, since they run code), and reload automatically when the files change:
+
+```
+tools/cpu_temp.sh            a tool the model can call. Header line:
+                               # nib: {"description": "…", "params": {"unit?": "c or f"}, "readonly": true}
+                             input JSON on stdin and as $NIB_UNIT; stdout is the result; non-zero exit = error.
+                             readonly tools run without asking; others ask like shell commands.
+                             Any of .sh .py .js .rb .pl .lua, or chmod +x.
+commands/review.md           /review: a prompt template ($ARGUMENTS, $1…; front matter `description:`)
+commands/deploy.sh           /deploy: runs the script with the arguments, shows its output
+hooks/before_tool*.sh        event JSON on stdin; exit 2 blocks the call, with stdout as the reason
+hooks/after_tool*.sh         stdout is appended to the tool result the model sees
+hooks/turn_end*.sh           exit 2 sends stdout back to the model to keep working (e.g. failing tests)
+skills/<name>/SKILL.md       front matter name/description; listed for the model to read when relevant
+```
+
+**Shared skills.** Skills installed with [`npx skills`](https://github.com/vercel-labs/skills) (or for other
+agents) load too, from `.agents/skills/` and `.claude/skills/` in the project (cwd up to the git root) and
+from `~/.agents/skills/`, `~/.config/agents/skills/` and `~/.claude/skills/`. They're instructions, not code,
+so project skills need no `/trust`. On a name clash nib's own `skills/` win, then the project's, then the
+user-wide ones. `npx skills add <repo> -a universal` (or `-a codex`, `-g` for every project) installs to a
+folder nib reads.
+
+**Costs.** The status bar shows the running session cost, priced per provider:
+
+| Provider | Where prices come from |
+|---|---|
+| Anthropic | built-in table from the official price list (incl. cache reads/writes, web search, Haiku 5.5 long-prompt tier) |
+| OpenAI, Gemini, xAI, Mistral, DeepSeek, Groq | that provider's own live price from OpenRouter's public catalog, cached for a day in `~/.local/share/nib` (long-prompt tiers and DeepSeek off-peak hours included) |
+| OpenRouter | the exact cost OpenRouter reports for each request |
+| llama.cpp, Ollama, LAN servers | free, or electricity: `/power` takes the GPU's draw while generating and your $/kWh; time is llama.cpp's own prompt-processing + generation timings (wall time for other servers) |
+
+Assistant replies render Markdown tables with borders, wrapping cells to fit the terminal.
+
+**Memory.** nib stays around 3 MB with local models and peaked at 20 MB in a stress test of ~700
+requests against a 1M-token-context model (the conversation is compacted by `/autocompact`, hard-capped
+at 8 MB of text, serialized straight into requests and session files without copies, and the on-screen
+transcript keeps ~3 MB of scrollback). Static musl builds use mimalloc, which returns freed memory to the OS.
+
+**Permissions.** Reads and read-only shell commands (`ls`, `rg`, `git diff`, …) run without asking.
+Edits show a colored diff and ask `[y]es · [a]lways · [n]o` (or type what to do instead).
+"Always" on a shell command allow-lists its prefix (e.g. `cargo build`) for the session.
+
+**Project instructions.** `AGENTS.md` (or `CLAUDE.md`) from the project root up to the git root, plus
+`~/.config/nib/AGENTS.md`, are added to the system prompt. `/init` writes one for you.
+
+## Providers
+
+`provider:model`, e.g. `anthropic:claude-opus-5-5` (default), `openai:gpt-5`, `openrouter:qwen/qwen3-coder`,
+`gemini:gemini-2.5-pro`, `groq:...`, `deepseek:deepseek-chat`, `xai:...`, `mistral:...`,
+`ollama:qwen3:8b`, `llamacpp:...`. Keys come from `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
+`OPENROUTER_API_KEY`, `GEMINI_API_KEY`, `GROQ_API_KEY`, `DEEPSEEK_API_KEY`, `XAI_API_KEY`, `MISTRAL_API_KEY`.
+
+Claude uses the native Messages API: streaming, adaptive thinking with reasoning summaries, prompt
+caching, server-side web search/fetch, and server-side refusal fallbacks (`fallbacks: "default"`,
+beta `server-side-fallback-2026-07-01`; on a policy decline the API continues on a fallback model and nib
+tells you). Everything else goes through the provider's OpenAI-compatible Chat Completions endpoint.
+
+### Config (optional): `~/.config/nib/config.json`
+
+```json
+{
+  "model": "anthropic:claude-opus-5-5",
+  "effort": "high",
+  "mode": "ask",
+  "web_tools": true,
+  "show_thinking": true,
+  "allow": ["cargo build", "cargo test", "make"],
+  "providers": {
+    "desktop": { "kind": "openai", "base_url": "http://192.168.1.10:11434/v1", "model": "qwen3-coder:30b" },
+    "openrouter": { "headers": { "X-Title": "nib" } }
+  }
+}
+```
+
+Provider fields: `kind` (`openai` or `anthropic`), `base_url`, `api_key_env`, `api_key`, `model`,
+`headers`, `extra_body` (merged into every request). `context_window` and `max_tokens` can be set at the top level.
+
+Sessions are saved under `~/.local/share/nib/sessions/`.
+
+## Build
+
+```sh
+cargo build --release          # for this machine
+```
+
+Release builds for every platform are made by GitHub Actions when a `v*` tag is pushed
+(`.github/workflows/release.yml`). To cross-compile static Raspberry Pi binaries yourself:
+
+```
+rustup target add aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf
+cargo install --locked cargo-zigbuild && pip install ziglang
+cargo zigbuild --release --target aarch64-unknown-linux-musl       # 64-bit Raspberry Pi OS
+cargo zigbuild --release --target armv7-unknown-linux-musleabihf   # 32-bit Raspberry Pi OS
+```
+
+On Windows, `build.cmd` does both. The website lives in `site/` and is deployed to Cloudflare Pages.
+
+## License
+
+MIT

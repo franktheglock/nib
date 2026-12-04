@@ -1,0 +1,234 @@
+//! nib: a tiny multi-provider coding agent for the terminal.
+
+mod agent;
+mod config;
+mod ext;
+mod llm;
+mod pricing;
+mod session;
+mod term;
+mod tools;
+mod tui;
+mod web;
+
+use agent::{Agent, Mode};
+use config::Config;
+use session::Session;
+use std::io::{IsTerminal, Read};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
+
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+pub static INTERRUPT: AtomicBool = AtomicBool::new(false);
+
+const HELP: &str = "nib — a tiny coding agent
+
+USAGE:
+    nib [OPTIONS] [PROMPT]
+
+OPTIONS:
+    -p, --print           Run PROMPT non-interactively, print the answer, exit
+    -m, --model SPEC      Model as provider:model (e.g. anthropic:claude-opus-5-5, llamacpp:Qwen3.8-27B)
+    -e, --effort LEVEL    Reasoning effort: low | medium | high | xhigh | max
+    -c, --continue        Continue the most recent conversation in this directory
+    -r, --resume          Pick a conversation to resume
+        --auto-edit       Auto-approve file edits inside the project
+        --yolo            Never ask for permission (careful!)
+    -h, --help            Show this help
+    -V, --version         Show the version
+
+In the app: /login adds API keys, /connect adds a llama.cpp/Ollama server, /model switches models,
+/help lists everything else.
+
+ENVIRONMENT:
+    ANTHROPIC_API_KEY, OPENAI_API_KEY, OPENROUTER_API_KEY, GEMINI_API_KEY, GROQ_API_KEY,
+    DEEPSEEK_API_KEY, XAI_API_KEY, MISTRAL_API_KEY   provider keys (or use /login)
+    NIB_MODEL      default model (provider:model)
+    Config: ~/.config/nib/config.json · Global instructions: ~/.config/nib/AGENTS.md
+";
+
+struct Args {
+    prompt: Option<String>,
+    print: bool,
+    model: Option<String>,
+    effort: Option<String>,
+    cont: bool,
+    resume: bool,
+    mode: Option<Mode>,
+}
+
+fn parse_args() -> Args {
+    let mut a = Args { prompt: None, print: false, model: None, effort: None, cont: false, resume: false, mode: None };
+    let mut it = std::env::args().skip(1);
+    let mut words = vec![];
+    while let Some(x) = it.next() {
+        match x.as_str() {
+            "-h" | "--help" => {
+                print!("{HELP}");
+                std::process::exit(0);
+            }
+            "-V" | "--version" => {
+                println!("nib {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
+            "-p" | "--print" => a.print = true,
+            "-m" | "--model" => a.model = it.next(),
+            "-e" | "--effort" => a.effort = it.next(),
+            "-c" | "--continue" => a.cont = true,
+            "-r" | "--resume" => a.resume = true,
+            "--yolo" | "--dangerously-skip-permissions" => a.mode = Some(Mode::Yolo),
+            "--auto-edit" => a.mode = Some(Mode::Edits),
+            s if s.starts_with('-') && s.len() > 1 => {
+                eprintln!("unknown option {s} (try --help)");
+                std::process::exit(2);
+            }
+            _ => words.push(x),
+        }
+    }
+    if !words.is_empty() {
+        a.prompt = Some(words.join(" "));
+    }
+    a
+}
+
+fn main() {
+    let args = parse_args();
+    let _ = ctrlc::set_handler(|| INTERRUPT.store(true, Ordering::Relaxed));
+    let cfg = match Config::load() {
+        Ok(c) => c,
+        Err(e) => {
+            term::error(&e);
+            std::process::exit(1);
+        }
+    };
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let cwd_s = cwd.display().to_string();
+
+    // Piped stdin becomes part of the prompt and implies --print.
+    let mut prompt = args.prompt.clone();
+    let mut print = args.print;
+    if !std::io::stdin().is_terminal() {
+        let mut s = String::new();
+        let _ = std::io::stdin().read_to_string(&mut s);
+        if !s.trim().is_empty() {
+            prompt = Some(match prompt {
+                Some(p) => format!("{p}\n\n<stdin>\n{s}\n</stdin>"),
+                None => s,
+            });
+        }
+        print = true;
+    }
+    if !print && !std::io::stdout().is_terminal() {
+        print = true;
+    }
+
+    let continued = if args.cont { session::list(&cwd_s).first().and_then(|m| Session::load(&m.id).ok()) } else { None };
+    let (provider, model) = match args.model.as_deref().or(continued.as_ref().map(|s| s.model.as_str()).filter(|m| !m.is_empty())) {
+        Some(spec) => match cfg.resolve(spec, None) {
+            Ok(x) => x,
+            Err(e) => {
+                term::error(&e);
+                std::process::exit(1);
+            }
+        },
+        None => cfg.default_model(),
+    };
+    let mode = args.mode.or_else(|| cfg.mode.as_deref().and_then(Mode::parse)).unwrap_or(Mode::Ask);
+    let mode = Arc::new(AtomicU8::new(mode as u8));
+    let effort_name = args.effort.clone().or(cfg.effort.clone()).unwrap_or_else(|| "high".into());
+    if !agent::EFFORTS.contains(&effort_name.as_str()) {
+        term::error("effort must be low, medium, high, xhigh or max");
+        std::process::exit(2);
+    }
+    let effort = Arc::new(AtomicU8::new(agent::effort_index(&effort_name)));
+    let spec = format!("{}:{}", provider.name, model);
+    let mut agent = Agent {
+        allow: cfg.allow.clone(),
+        show_thinking: cfg.show_thinking && !print,
+        provider,
+        model,
+        effort: effort.clone(),
+        autocompact: cfg.autocompact,
+        mode: mode.clone(),
+        system: String::new(),
+        base_system: agent::system_prompt(&cwd),
+        tools: vec![],
+        ext: Default::default(),
+        inbox: None,
+        deferred: Default::default(),
+        session: Session::new(&cwd_s, &spec),
+        last_usage: Default::default(),
+        pending: vec![],
+        emit: agent::plain_emitter(),
+        model_ctx: None,
+        ctx_cache: vec![],
+        price: Default::default(),
+        unpriced: 0,
+        cwd: cwd.clone(),
+        cfg,
+    };
+
+    agent.ext = ext::load(&agent.cwd);
+    agent.refresh_tools();
+
+    if print {
+        term::PRINT_MODE.store(true, Ordering::Relaxed);
+        if let Some(s) = continued {
+            agent.session = s;
+        }
+        let Some(p) = prompt else {
+            term::error("nothing to do: give a prompt (nib -p \"...\")");
+            std::process::exit(2);
+        };
+        agent.refresh_ctx();
+        agent.handle(&p);
+        return;
+    }
+
+    // Interactive: the agent runs on its own thread and talks to the TUI over channels.
+    let (ev_tx, ev_rx) = mpsc::channel();
+    agent.emit = Box::new(move |ev| {
+        let _ = ev_tx.send(ev);
+    });
+    let (cmd_tx, cmd_rx) = mpsc::channel::<String>();
+    let resume_id = continued.map(|s| s.id);
+    let pick_resume = args.resume;
+    let worker = std::thread::spawn(move || {
+        agent.inbox = Some(cmd_rx);
+        agent.welcome();
+        if let Some(id) = resume_id {
+            agent.handle(&format!("/resume {id}"));
+        } else if pick_resume {
+            agent.handle("/resume");
+        }
+        if let Some(p) = prompt {
+            agent.handle(&p);
+        }
+        while let Some(line) = agent.next_input() {
+            agent.handle(&line);
+        }
+        agent.session.save();
+        (agent.session.id.clone(), agent.session.messages.len())
+    });
+    if let Err(e) = tui::run(ev_rx, cmd_tx, mode, effort, cwd) {
+        term::error(&format!("terminal error: {e}"));
+    }
+    INTERRUPT.store(true, Ordering::Relaxed);
+    let t0 = Instant::now();
+    while !worker.is_finished() && t0.elapsed() < Duration::from_secs(3) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if worker.is_finished() {
+        if let Ok((id, n)) = worker.join() {
+            if n > 0 {
+                term::note(&format!("Saved. Resume with: nib -c   ({id})"));
+            }
+        }
+    }
+    std::process::exit(0);
+}
