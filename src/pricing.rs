@@ -30,6 +30,8 @@ pub enum Priced {
     Energy { watts: f64, usd_per_kwh: f64 },
     /// Local model, no power settings.
     Free,
+    /// A flat-rate plan: nothing per request.
+    Subscription,
     Unknown(String),
 }
 
@@ -39,7 +41,7 @@ impl Priced {
             Priced::Rates { rates, .. } => Some(cost(rates, u)),
             Priced::Reported(list) => u.reported.or_else(|| list.as_ref().map(|r| cost(r, u))),
             Priced::Energy { watts, usd_per_kwh } => Some(watts * u.secs / 3600.0 / 1000.0 * usd_per_kwh),
-            Priced::Free => Some(0.0),
+            Priced::Free | Priced::Subscription => Some(0.0),
             Priced::Unknown(_) => None,
         }
     }
@@ -65,6 +67,7 @@ impl Priced {
                 money(watts / 1000.0 * usd_per_kwh)
             ),
             Priced::Free => "free (local model) — set /power to count electricity".into(),
+            Priced::Subscription => "covered by your subscription (not billed per request)".into(),
             Priced::Unknown(why) => format!("unknown: {why}"),
         }
     }
@@ -357,6 +360,9 @@ pub fn is_local(p: &Provider) -> bool {
 
 /// Work out how `provider:model` is billed. Does network I/O (cached); call off the UI thread.
 pub fn lookup(p: &Provider, model: &str, usd_per_kwh: Option<f64>) -> Priced {
+    if p.subscription {
+        return Priced::Subscription;
+    }
     if p.kind == Kind::Anthropic && p.base_url.contains("api.anthropic.com") {
         return match anthropic(model) {
             Some(rates) => Priced::Rates { rates, source: "Anthropic price list (built in)".into() },
@@ -461,6 +467,7 @@ mod tests {
         let prov = |n: &str| Provider {
             name: n.into(), kind: Kind::OpenAi, base_url: String::new(), key_env: None, key: None,
             default_model: None, headers: vec![], extra_body: None, custom: false, watts: None,
+            models_url: None, subscription: false,
         };
         let id = |p: &str, m: &str| resolve(&models, &prov(p), m).map(|v| v["id"].as_str().unwrap().to_string());
         assert_eq!(id("openai", "gpt-5.5").as_deref(), Some("openai/gpt-5.5"));

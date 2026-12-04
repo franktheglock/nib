@@ -42,6 +42,8 @@ nib -m openai:gpt-5         pick a model        --auto-edit / --yolo   permissio
 
 `nib` opens a full-screen TUI: a scrolling transcript, a multi-line input box, and a status bar
 (model · effort · permission mode · context used · cost). Type `/` for a command popup.
+The terminal tab is named after the conversation (`nib · fix the fan curve`), with a spinner while nib
+works and `?` while it waits for you. Set `"terminal_title": false` in `config.json` to turn that off.
 
 | Key | |
 |---|---|
@@ -67,20 +69,21 @@ current tool call finishes), not after the whole turn. Commands typed meanwhile 
 | Command | |
 |---|---|
 | `/connect host:port [name]` | add a llama.cpp / Ollama / LM Studio / vLLM server, then pick a model |
-| `/login [provider] [key]` | store an API key (validated; `~/.config/nib/credentials.json`, mode 600) · `/logout` |
+| `/login [provider] [key]` | sign in: pick **Subscription** (OpenCode Go) or **API key** (any provider, including a llama.cpp/Ollama server started with an API key); keys are validated and stored in `~/.config/nib/credentials.json`, mode 600 · `/logout` |
 | `/model [provider:model]` | model picker (shows context size and which llama.cpp models are loaded), or switch directly |
 | `/effort`, `/mode` | pickers, or `/effort high`, `/mode yolo` |
 | `/power [watts] [$/kWh]` | local models: count electricity (`/power 350 0.15`, `/power off`) |
 | `/cost` | session cost, last request's tokens, and where the price came from |
 | `/compact [focus]` | summarize the conversation to free context |
 | `/autocompact [N\|off]` | auto-compact when the context is N% full (default 80); also runs mid-task during long tool loops |
-| `/search [provider]` | web search provider (picker), `/search searxng http://host:8888`, `/search off` |
+| `/search [provider]` | web search provider (picker), `/search key <provider>` to set its key, `/search searxng http://host:8888`, `/search off` |
+| `/theme [name\|create]` | color theme picker with live preview, or design your own with nib |
 | `/extensions`, `/reload`, `/trust` | list your tools/commands/hooks/skills · reload now · allow this project's `.nib/` |
 | `/clear` (or `/new`), `/resume`, `/thinking`, `/init`, `/help`, `/exit` | |
 
 **Web search.** Claude models use Anthropic's built-in server-side search and fetch. Every other model
 gets nib's own `web_search` and `web_fetch` tools. `web_fetch` turns HTML into readable text and keeps links;
-long pages come in chunks. `/search` picks the provider, and `/login <provider>` stores its key:
+long pages come in chunks. `/search` picks the provider (asking for its key when it needs one), and `/search key <provider>` changes a stored key:
 
 | Provider | Key | Notes |
 |---|---|---|
@@ -114,6 +117,12 @@ hooks/after_tool*.sh         stdout is appended to the tool result the model see
 hooks/turn_end*.sh           exit 2 sends stdout back to the model to keep working (e.g. failing tests)
 skills/<name>/SKILL.md       front matter name/description; listed for the model to read when relevant
 ```
+
+For anything with UI or state, write an **extension program**: `extensions/<name>.py` or `.mjs`, using
+nib's SDK (`import nib`). It runs alongside nib and can add commands, tools and shortcuts, intercept
+tool calls and input, and draw UI: dialogs, status-bar text, widgets above or below the input, a
+header or footer, and its own components inline or as overlays. Its API mirrors pi's extension API.
+See [docs/extensions.md](docs/extensions.md).
 
 **Shared skills.** Skills installed with [`npx skills`](https://github.com/vercel-labs/skills) (or for other
 agents) load too, from `.agents/skills/` and `.claude/skills/` in the project (cwd up to the git root) and
@@ -149,8 +158,16 @@ Edits show a colored diff and ask `[y]es · [a]lways · [n]o` (or type what to d
 
 `provider:model`, e.g. `anthropic:claude-opus-5-5` (default), `openai:gpt-5`, `openrouter:qwen/qwen3-coder`,
 `gemini:gemini-2.5-pro`, `groq:...`, `deepseek:deepseek-chat`, `xai:...`, `mistral:...`,
-`ollama:qwen3:8b`, `llamacpp:...`. Keys come from `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
-`OPENROUTER_API_KEY`, `GEMINI_API_KEY`, `GROQ_API_KEY`, `DEEPSEEK_API_KEY`, `XAI_API_KEY`, `MISTRAL_API_KEY`.
+`ollama:qwen3:8b`, `llamacpp:...`, `opencode-go:...`. Keys come from `/login` or `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
+`OPENROUTER_API_KEY`, `GEMINI_API_KEY`, `GROQ_API_KEY`, `DEEPSEEK_API_KEY`, `XAI_API_KEY`, `MISTRAL_API_KEY`,
+`OPENCODE_API_KEY`. Ollama and llama.cpp work without a key, or with one if your server requires it.
+
+**OpenCode Go** is a low-cost subscription for open coding models. Run `/login`, choose Subscription,
+paste a key from opencode.ai/console (Account → Personal API keys), then pick a model. nib sends the
+`x-opencode-session` header Go uses to route and cache each conversation. Requests aren't costed, since
+the plan is flat-rate. Any provider can send extra headers from `config.json`, and `{session}` in a value
+becomes the conversation's id:
+`"providers": {"mine": {"base_url": "…", "headers": {"x-session": "{session}"}}}`.
 
 Claude uses the native Messages API: streaming, adaptive thinking with reasoning summaries, prompt
 caching, server-side web search/fetch, and server-side refusal fallbacks (`fallbacks: "default"`,

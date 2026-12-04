@@ -65,8 +65,11 @@ pub trait Sink {
     fn server_tool(&mut self, name: &str, input: &Value);
 }
 
+#[derive(Clone, Copy)]
 pub struct Req<'a> {
     pub provider: &'a Provider,
+    /// The conversation's id, for providers that route by session (`{session}` in a header).
+    pub session: &'a str,
     pub model: &'a str,
     pub system: &'a str,
     pub messages: &'a [Value],
@@ -78,6 +81,18 @@ pub struct Req<'a> {
 }
 
 pub fn send(req: &Req, sink: &mut dyn Sink) -> Result<Turn, LlmErr> {
+    if req.provider.headers.iter().any(|(_, v)| v.contains("{session}")) {
+        let mut p = req.provider.clone();
+        for (_, v) in p.headers.iter_mut() {
+            *v = v.replace("{session}", req.session);
+        }
+        p.headers.retain(|(_, v)| !v.is_empty());
+        return send_inner(&Req { provider: &p, ..*req }, sink);
+    }
+    send_inner(req, sink)
+}
+
+fn send_inner(req: &Req, sink: &mut dyn Sink) -> Result<Turn, LlmErr> {
     let t0 = std::time::Instant::now();
     let mut turn = match req.provider.kind {
         Kind::Anthropic => anthropic(req, sink),
@@ -815,7 +830,8 @@ pub fn list_models(p: &Provider, timeout_secs: u64) -> Result<Vec<ModelInfo>, St
             if let Some(k) = p.api_key() {
                 h.push(("authorization".to_string(), format!("Bearer {k}")));
             }
-            (format!("{}/models", p.base_url), h)
+            h.extend(p.headers.iter().filter(|(_, v)| !v.contains("{session}")).cloned());
+            (p.models_url.clone().unwrap_or_else(|| format!("{}/models", p.base_url)), h)
         }
     };
     let mut r = http().get(&url).timeout(Duration::from_secs(timeout_secs));

@@ -14,7 +14,7 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub const KINDS: [&str; 4] = ["tools", "commands", "hooks", "skills"];
+pub const KINDS: [&str; 5] = ["tools", "commands", "hooks", "skills", "extensions"];
 pub const EVENTS: [&str; 3] = ["before_tool", "after_tool", "turn_end"];
 pub const BUILTIN_TOOLS: [&str; 6] = ["bash", "read_file", "write_file", "edit_file", "web_search", "web_fetch"];
 
@@ -101,6 +101,11 @@ fn roots(cwd: &Path) -> Vec<PathBuf> {
     r
 }
 
+/// Where long-running extension programs live, user-wide first (project ones win on clashes).
+pub fn extension_dirs(cwd: &Path) -> Vec<PathBuf> {
+    roots(cwd).into_iter().map(|r| r.join("extensions")).collect()
+}
+
 /// Skill folders other agents share (`npx skills` installs here), lowest priority first:
 /// user-wide ~/.claude, ~/.config/agents, ~/.agents, then the project's .claude and .agents
 /// folders from the git root down to cwd. nib's own skills/ folders load after these and win.
@@ -151,10 +156,19 @@ pub fn stamp(cwd: &Path) -> u64 {
     for (kind, dir) in dirs {
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
         for e in rd.flatten() {
+            if e.file_name() == "node_modules" {
+                continue;
+            }
             e.file_name().hash(&mut h);
             let mut paths = vec![e.path()];
             if kind == "skills" {
                 paths.push(e.path().join("SKILL.md"));
+            }
+            if kind == "extensions" && e.path().is_dir() {
+                // a folder extension: watch the files directly inside it
+                if let Ok(rd) = std::fs::read_dir(e.path()) {
+                    paths.extend(rd.flatten().map(|f| f.path()).filter(|f| f.is_file()));
+                }
             }
             for p in paths {
                 if let Ok(m) = std::fs::metadata(&p) {
@@ -210,6 +224,11 @@ fn front_matter(text: &str) -> (Vec<(String, String)>, &str) {
     }
     let body = rest[end + 4..].trim_start_matches(['-']).trim_start_matches(['\r', '\n']);
     (fields, body)
+}
+
+/// Whether a file can be run as an extension script (by extension or executable bit).
+pub fn runnable(p: &Path) -> bool {
+    is_runnable(p)
 }
 
 fn is_runnable(p: &Path) -> bool {
@@ -453,8 +472,11 @@ Directories: user-wide {u}/{{tools,commands,hooks,skills}}/ (prefer this), or fo
 - Command: commands/<name>.md is a prompt template for /<name>: $ARGUMENTS becomes the text after the command; optional front matter `description:`. A runnable commands/<name> script instead runs with the arguments and shows its output.
 - Hook: runnable hooks/before_tool*, hooks/after_tool*, hooks/turn_end* receive the event as JSON on stdin ({{\"event\", \"tool\", \"input\", \"output\", \"is_error\", \"cwd\"}}). before_tool exiting 2 blocks the call (stdout is the reason); after_tool's stdout is appended to the tool result; turn_end exiting 2 sends its stdout back to you to keep working (e.g. run the tests).
 - Skill: skills/<name>/SKILL.md with front matter `name:` and `description:`; read it with read_file when it's relevant.
-",
+- Extension (for UI and anything stateful): a long-running program extensions/<name>.py or .mjs (or a folder with main.py/main.mjs) using nib's SDK (`import nib` in Python, `import nib from \"nib\"` in JS). It can register commands, tools and keyboard shortcuts, react to events (block or rewrite tool calls, transform input), and drive the UI: dialogs (select, confirm, input, editor), status-bar text, widgets above or below the input, a custom footer or header, the working message, and custom full-screen or overlay components. Read the SDK's own docs before writing one: {sdk}/nib.py and {sdk}/nib.mjs. Extensions restart automatically when their files change.
+{theme}",
             u = short(&user),
+            sdk = short(&crate::host::sdk_dir()),
+            theme = crate::theme::prompt(),
         );
         if !self.skills.is_empty() {
             s.push_str("\nSkills available (read the file before doing a task it covers):\n");

@@ -2,6 +2,7 @@
 //! It never draws anything itself; it emits `Ev`s that the TUI (or the plain
 //! printer used by `--print`) renders.
 
+use crate::host::{self, In, Op, Reply};
 use crate::config::{self, Config, Kind, Provider};
 use crate::pricing::{self, Priced};
 use std::sync::Mutex;
@@ -20,7 +21,7 @@ use std::time::Instant;
 pub const COMMANDS: &[(&str, &str)] = &[
     ("/model", "switch model (opens a picker; or /model provider:model)"),
     ("/connect", "connect a llama.cpp / Ollama / OpenAI-compatible server: /connect host:port"),
-    ("/login", "add an API key for a provider"),
+    ("/login", "sign in: a subscription (OpenCode Go) or an API key"),
     ("/logout", "forget a stored API key"),
     ("/effort", "reasoning effort: low | medium | high | xhigh | max"),
     ("/autocompact", "compact the context automatically at N% full: /autocompact 70 | off"),
@@ -31,10 +32,11 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/resume", "resume an earlier conversation in this directory"),
     ("/cost", "token usage, cost and where prices come from"),
     ("/power", "local models: GPU watts and electricity $/kWh, so cost counts power"),
-    ("/search", "web search provider for web_search: brave, tinyfish, tavily, exa, … or off"),
+    ("/search", "web search provider and its key: brave, tinyfish, tavily, exa, … or off"),
     ("/extensions", "list your tools, commands, hooks and skills (and any problems)"),
     ("/reload", "reload extensions now (they also reload automatically when files change)"),
     ("/trust", "allow this project's .nib/ extensions to load and run"),
+    ("/theme", "color theme: pick one, or design your own with nib"),
     ("/thinking", "show/hide reasoning summaries"),
     ("/init", "create or improve AGENTS.md for this project"),
     ("/help", "commands and keys"),
@@ -88,6 +90,20 @@ pub enum Ev {
     Input { title: String, secret: bool, prefix: String },
     Clear,
     TurnEnd(String),
+    /// A request from an extension for the UI.
+    Ui(crate::host::UiReq),
+    /// An extension stopped: drop its status, widgets and components.
+    ExtGone(String),
+    /// Replace how the latest tool call (header) and/or its result are shown (ANSI lines).
+    ToolDisplay { call: Option<String>, result: Option<String> },
+    /// Information shown in a panel that Esc closes (/cost, /help, …).
+    Panel { title: String, text: String },
+    /// The theme changed (already applied); redraw everything.
+    Theme,
+    /// Pick a theme with a live preview as the selection moves.
+    ThemePick { title: String, items: Vec<(String, String)> },
+    /// Extension output in the transcript (ANSI lines).
+    Custom(String),
 }
 
 pub type Emit = Box<dyn FnMut(Ev) + Send>;
@@ -146,9 +162,15 @@ pub struct Agent {
     pub ext: crate::ext::Ext,
     /// What the user submits (from the TUI). Read between steps of a turn too, so
     /// messages typed while the agent works reach the model at its next request.
-    pub inbox: Option<mpsc::Receiver<String>>,
-    /// Commands that arrived mid-turn, run once the turn ends.
-    pub deferred: std::collections::VecDeque<String>,
+    pub inbox: Option<mpsc::Receiver<In>>,
+    /// Commands (and extension requests) that arrived mid-turn, run once the turn ends.
+    pub deferred: std::collections::VecDeque<In>,
+    /// Registration version of the extension host last seen.
+    pub host_ver: u64,
+    /// Tools an extension narrowed the set to (None = all).
+    pub active_tools: Option<Vec<String>>,
+    pub session_name: String,
+    pub idle: bool,
     pub session: Session,
     pub last_usage: Usage,
     pub allow: Vec<String>,
@@ -173,6 +195,7 @@ impl Sink for SinkTo<'_> {
     fn text(&mut self, s: &str) {
         if !self.quiet {
             (self.emit)(Ev::Text(s.to_string()));
+            host::get().emit("message_update", json!({"delta": s}));
         }
     }
     fn thinking(&mut self, s: &str) {
@@ -239,6 +262,16 @@ fn history_bytes(v: &[Value]) -> usize {
 
 pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
+/// The short form of a tool result shown in the transcript: its last lines.
+fn summarize(content: &str) -> String {
+    let lines: Vec<&str> = content.trim_end().lines().collect();
+    if lines.len() > 12 {
+        format!("… {} lines above\n{}", lines.len() - 12, lines[lines.len() - 12..].join("\n"))
+    } else {
+        lines.join("\n")
+    }
+}
+
 pub fn effort_index(e: &str) -> u8 {
     EFFORTS.iter().position(|x| *x == e).unwrap_or(2) as u8
 }
@@ -303,6 +336,7 @@ impl Agent {
             cost: self.session.cost,
             cost_note: match self.price.lock().unwrap().as_ref() {
                 Some((s, Priced::Free)) if *s == self.spec() => "free".into(),
+                Some((s, Priced::Subscription)) if *s == self.spec() => "subscription".into(),
                 Some((s, Priced::Unknown(_))) if *s == self.spec() => "cost ?".into(),
                 _ => String::new(),
             },
@@ -310,7 +344,30 @@ impl Agent {
         }
     }
 
+    /// What extensions can read without waiting for this thread.
+    pub fn update_snap(&self) {
+        let h = host::get();
+        let tools: Vec<String> = self.tools.iter().filter_map(|t| t["name"].as_str().map(String::from)).collect();
+        let mut all: Vec<String> = tools::definitions().iter().chain(self.ext.definitions().iter()).filter_map(|t| t["name"].as_str().map(String::from)).collect();
+        all.extend(h.reg.lock().unwrap().tools.iter().map(|t| t.name.clone()));
+        let mut s = h.snap.lock().unwrap();
+        s.idle = self.idle;
+        s.model = self.spec();
+        s.thinking_level = self.effort().to_string();
+        s.mode = self.mode().name().to_string();
+        s.context_tokens = self.used_tokens();
+        s.context_window = self.window();
+        s.cost = self.session.cost;
+        s.system_prompt = self.system.clone();
+        s.active_tools = tools;
+        s.tools = all;
+        s.session_id = self.session.id.clone();
+        s.session_name = self.session_name.clone();
+        s.messages = self.session.messages.len();
+    }
+
     pub fn emit_status(&mut self) {
+        self.update_snap();
         let s = self.status();
         self.send(Ev::Status(s));
     }
@@ -322,6 +379,7 @@ impl Agent {
             let messages = msgs.unwrap_or(&self.session.messages);
             let req = Req {
                 provider: &self.provider,
+                session: &self.session.id,
                 model: &self.model,
                 system: &self.system,
                 messages,
@@ -352,10 +410,21 @@ impl Agent {
                 format!("No API key for {}. Use /login to add one, or /connect to use a llama.cpp server.", self.provider.name),
             );
         }
-        let cmds = self.ext.commands.iter().map(|c| (format!("/{}", c.name), c.description.clone())).collect();
+        self.host_ver = host::get().version.load(Ordering::Relaxed);
+        self.refresh_tools();
+        let cmds = self.command_list();
         self.send(Ev::Commands(cmds));
         for p in self.ext.problems.clone() {
             self.note(Level::Warn, format!("extension skipped: {p}"));
+        }
+        for p in host::get().problems.lock().unwrap().clone() {
+            self.note(Level::Warn, format!("extension failed to start: {p}"));
+        }
+        if self.cfg.theme.is_none() {
+            // asked once: the default is saved now, so dismissing the picker keeps it
+            crate::theme::save("terminal");
+            self.cfg.theme = Some("terminal".into());
+            self.theme_picker("Pick a theme · ↑↓ to preview · change it any time with /theme");
         }
         if let Some((dir, false)) = self.ext.project.clone() {
             let has = ext::KINDS.iter().any(|k| std::fs::read_dir(dir.join(k)).is_ok_and(|mut d| d.next().is_some()));
@@ -373,22 +442,113 @@ impl Agent {
         if line.is_empty() {
             return;
         }
+        self.idle = false;
+        self.update_snap();
         self.reload_ext(false, false);
         if line.starts_with('/') {
             self.command(line);
         } else if let Some(cmd) = line.strip_prefix('!') {
             self.shell(cmd.trim());
         } else {
-            self.send(Ev::User(line.to_string()));
-            let text = self.expand_mentions(line);
-            self.turn(&text);
+            // extensions may rewrite the input or handle it themselves
+            let mut text = line.to_string();
+            let mut handled = false;
+            for (_, r) in host::get().intercept("input", json!({"text": text, "source": "interactive"}), |r| r["action"] == "handled") {
+                match r["action"].as_str() {
+                    Some("handled") => handled = true,
+                    Some("transform") => text = r["text"].as_str().unwrap_or(&text).to_string(),
+                    _ => {}
+                }
+            }
+            if !handled {
+                self.send(Ev::User(line.to_string()));
+                let text = self.expand_mentions(&text);
+                self.turn(&text);
+            }
         }
         self.send(Ev::Busy(None));
+        self.idle = true;
         self.emit_status();
     }
 
-    /// The next line to handle: deferred commands first, then whatever the user sends.
-    pub fn next_input(&mut self) -> Option<String> {
+    /// A line from the user, or a request from an extension.
+    pub fn handle_in(&mut self, i: In) {
+        match i {
+            In::Line(l) => self.handle(&l),
+            In::Op(op, reply) => {
+                self.idle = false;
+                self.update_snap();
+                self.op(op, reply);
+                self.send(Ev::Busy(None));
+                self.idle = true;
+                self.emit_status();
+            }
+        }
+    }
+
+    /// Carry out an extension's request (when idle; steering messages also mid-turn).
+    fn op(&mut self, op: Op, reply: Reply) {
+        match op {
+            Op::SendUser { text, .. } => {
+                reply.ok(json!(true));
+                self.send(Ev::User(text.clone()));
+                let t = self.expand_mentions(&text);
+                self.turn(&t);
+            }
+            Op::SendMessage { content, display, trigger, .. } => {
+                reply.ok(json!(true));
+                match &display {
+                    Some(lines) if !lines.is_empty() => self.send(Ev::Custom(lines.join("\n"))),
+                    Some(_) => {}
+                    None => self.send(Ev::Custom(content.clone())),
+                }
+                if trigger {
+                    self.turn(&content);
+                } else {
+                    self.pending.push(content);
+                }
+            }
+            Op::SetModel(spec) => match self.cfg.resolve(&spec, Some(&self.provider.name.clone())) {
+                Ok(_) => {
+                    self.switch_model(&spec);
+                    reply.ok(json!(self.spec()));
+                }
+                Err(e) => reply.err(e),
+            },
+            Op::SetThinking(level) => {
+                if EFFORTS.contains(&level.as_str()) {
+                    self.command(&format!("/effort {level}"));
+                    reply.ok(json!(true));
+                } else {
+                    reply.err("thinking level must be low, medium, high, xhigh or max");
+                }
+            }
+            Op::Compact(instr) => {
+                self.compact(&instr);
+                reply.ok(json!(true));
+            }
+            Op::NewSession => {
+                self.command("/new");
+                reply.ok(json!(self.session.id));
+            }
+            Op::SetActiveTools(names) => {
+                self.active_tools = Some(names);
+                self.refresh_tools();
+                reply.ok(json!(true));
+            }
+            Op::SetSessionName(n) => {
+                self.session_name = n;
+                reply.ok(json!(true));
+            }
+            Op::Reload => {
+                reply.ok(json!(true));
+                self.reload_ext(true, false);
+            }
+        }
+    }
+
+    /// The next thing to handle: deferred input first, then whatever arrives.
+    pub fn next_input(&mut self) -> Option<In> {
         if let Some(l) = self.deferred.pop_front() {
             return Some(l);
         }
@@ -401,16 +561,40 @@ impl Agent {
     fn take_followups(&mut self) {
         let Some(rx) = &self.inbox else { return };
         let mut msgs = vec![];
-        while let Ok(l) = rx.try_recv() {
-            let t = l.trim();
-            if t.is_empty() {
-                continue;
+        let mut steer: Vec<(String, Option<Vec<String>>)> = vec![];
+        let mut later: Vec<In> = vec![];
+        while let Ok(i) = rx.try_recv() {
+            match i {
+                In::Line(l) => {
+                    let t = l.trim();
+                    if t.is_empty() {
+                        continue;
+                    }
+                    if t.starts_with('/') || t.starts_with('!') || !self.deferred.is_empty() || !later.is_empty() {
+                        later.push(In::Line(l));
+                    } else {
+                        msgs.push(t.to_string());
+                    }
+                }
+                In::Op(Op::SendUser { text, steer: true }, r) => {
+                    r.ok(json!(true));
+                    msgs.push(text);
+                }
+                In::Op(Op::SendMessage { content, display, steer: true, .. }, r) => {
+                    r.ok(json!(true));
+                    steer.push((content, display));
+                }
+                other => later.push(other),
             }
-            if t.starts_with('/') || t.starts_with('!') || !self.deferred.is_empty() {
-                self.deferred.push_back(l);
-            } else {
-                msgs.push(t.to_string());
+        }
+        self.deferred.extend(later);
+        for (content, display) in steer {
+            match display {
+                Some(lines) if !lines.is_empty() => self.send(Ev::Custom(lines.join("\n"))),
+                Some(_) => {}
+                None => self.send(Ev::Custom(content.clone())),
             }
+            push_user(&mut self.session.messages, vec![text_block(&content)]);
         }
         for m in msgs {
             self.send(Ev::User(m.clone()));
@@ -538,7 +722,21 @@ impl Agent {
             self.note(Level::Dim, "Context is nearly full; compacting first…");
             self.compact("");
         }
+        let h = host::get();
         let mut blocks: Vec<Value> = self.pending.drain(..).map(|p| text_block(&p)).collect();
+        // extensions can add context and change the system prompt for this request
+        let saved_system = self.system.clone();
+        for (_, r) in h.intercept("before_agent_start", json!({"prompt": user_text, "system_prompt": self.system}), |_| false) {
+            if let Some(sp) = r["system_prompt"].as_str() {
+                self.system = sp.to_string();
+            }
+            if let Some(m) = r["message"].as_str().or(r["message"]["content"].as_str()) {
+                blocks.push(text_block(m));
+            }
+        }
+        crate::INTERRUPT.store(false, Ordering::Relaxed);
+        h.emit("agent_start", json!({"prompt": user_text}));
+        let mut turn_index = 0u32;
         blocks.push(text_block(user_text));
         push_user(&mut self.session.messages, blocks);
         self.session.save();
@@ -548,8 +746,19 @@ impl Agent {
         loop {
             self.reload_ext(false, false);
             self.send(Ev::Busy(Some("thinking".into())));
+            h.emit("turn_start", json!({"turn_index": turn_index}));
+            h.emit("message_start", json!({"role": "assistant"}));
             let res = self.call(None, false, false);
             self.send(Ev::BlockEnd);
+            if let Ok(t) = &res {
+                if h.wants("message_end") || h.wants("turn_end") {
+                    let text: String = t.content.iter().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n");
+                    h.emit("message_end", json!({"role": "assistant", "text": text, "content": t.content}));
+                    let calls = t.content.iter().filter(|b| b["type"] == "tool_use").count();
+                    h.emit("turn_end", json!({"turn_index": turn_index, "text": text, "tool_calls": calls}));
+                }
+            }
+            turn_index += 1;
             let turn = match res {
                 Err(LlmErr::Interrupted) => {
                     self.note(Level::Warn, "⏹ Interrupted. What should I do instead?");
@@ -619,6 +828,8 @@ impl Agent {
             }
         }
         self.session.save();
+        self.system = saved_system;
+        h.emit("agent_end", json!({"messages": self.session.messages.len(), "cost": self.session.cost}));
         let ctx = self.last_usage.context();
         let mut parts = vec![self.model.clone()];
         if calls > 0 {
@@ -663,6 +874,30 @@ impl Agent {
             let header = tools::describe(&name, input, &self.cwd);
             let preview = tools::preview(&name, input, &self.cwd);
             (self.emit)(Ev::Tool { header, preview });
+            // extensions see the call first: they can block it, change its input, or draw it
+            let h = host::get();
+            let mut changed: Option<Value> = None;
+            let mut blocked: Option<String> = None;
+            for (ext, r) in h.intercept("tool_call", json!({"tool_name": name, "tool_call_id": id, "input": input}), |r| r["block"].as_bool().unwrap_or(false)) {
+                if r["block"].as_bool().unwrap_or(false) {
+                    blocked = Some(r["reason"].as_str().map(String::from).unwrap_or_else(|| format!("blocked by extension {ext}")));
+                }
+                if r["input"].is_object() {
+                    changed = Some(r["input"].clone());
+                }
+                let lines = host::lines_of(&r["display"]);
+                if !lines.is_empty() {
+                    (self.emit)(Ev::ToolDisplay { call: Some(lines.join("\n")), result: None });
+                }
+            }
+            if let Some(reason) = blocked {
+                (self.emit)(Ev::ToolDone { summary: format!("blocked: {}", term::clip(&reason, 200)), error: true });
+                result(format!("This tool call was blocked: {reason}"), true);
+                continue;
+            }
+            let owned = changed.unwrap_or_else(|| input.clone());
+            let input = &owned;
+            h.emit("tool_execution_start", json!({"tool_name": name, "tool_call_id": id, "input": input}));
             if let Some(reason) = self.before_tool_hooks(&name, input) {
                 (self.emit)(Ev::ToolDone { summary: format!("blocked by hook: {}", term::clip(&reason, 200)), error: true });
                 result(format!("A before_tool hook blocked this call: {reason}"), true);
@@ -685,8 +920,29 @@ impl Agent {
                 }
             }
             (self.emit)(Ev::Busy(Some(if name == "bash" { "running".into() } else { name.clone() })));
+            let mut display_result: Option<String> = None;
             let mut out = if name == "web_search" || name == "web_fetch" {
                 self.web_tool(&name, input)
+            } else if let Some(t) = h.tool(&name) {
+                match h.run_tool(&t, &id, input) {
+                    Ok(v) => {
+                        let content = match &v["content"] {
+                            Value::String(s) => s.clone(),
+                            Value::Null => String::new(),
+                            other => other.to_string(),
+                        };
+                        let call = host::lines_of(&v["display"]["call"]);
+                        if !call.is_empty() {
+                            (self.emit)(Ev::ToolDisplay { call: Some(call.join("\n")), result: None });
+                        }
+                        let res = host::lines_of(&v["display"]["result"]);
+                        if !res.is_empty() {
+                            display_result = Some(res.join("\n"));
+                        }
+                        tools::Outcome { summary: summarize(&content), content, is_error: v["is_error"].as_bool().unwrap_or(false) }
+                    }
+                    Err(e) => tools::Outcome { content: e.clone(), summary: e, is_error: true },
+                }
             } else if self.ext.tool(&name).is_some() {
                 self.ext_tool(&name, input)
             } else {
@@ -694,8 +950,31 @@ impl Agent {
                 tools::run(&name, input, &self.cwd, &mut |t| emit(Ev::ToolOutput(t)))
             };
             self.after_tool_hooks(&name, input, &mut out);
+            if h.wants("tool_result") {
+                let clipped: String = out.content.chars().take(100_000).collect();
+                for (_, r) in h.intercept("tool_result", json!({"tool_name": name, "tool_call_id": id, "input": input, "content": clipped, "is_error": out.is_error}), |_| false) {
+                    if let Some(c) = r["content"].as_str() {
+                        out.content = c.to_string();
+                        out.summary = summarize(c);
+                    }
+                    if let Some(e) = r["is_error"].as_bool() {
+                        out.is_error = e;
+                    }
+                    let lines = host::lines_of(&r["display"]);
+                    if !lines.is_empty() {
+                        display_result = Some(lines.join("\n"));
+                    }
+                }
+            }
             let summary = if out.summary.trim().is_empty() { "(no output)".to_string() } else { out.summary.clone() };
             (self.emit)(Ev::ToolDone { summary, error: out.is_error });
+            if let Some(d) = display_result {
+                (self.emit)(Ev::ToolDisplay { call: None, result: Some(d) });
+            }
+            if h.wants("tool_execution_end") {
+                let c: String = out.content.chars().take(20_000).collect();
+                h.emit("tool_execution_end", json!({"tool_name": name, "tool_call_id": id, "content": c, "is_error": out.is_error}));
+            }
             if crate::INTERRUPT.load(Ordering::Relaxed) {
                 stop_turn = true;
             }
@@ -724,6 +1003,7 @@ impl Agent {
             ("web_fetch", Mode::Ask) => !self.allow.contains(&format!("fetch:{}", host(tools::s(input, "url")))),
             ("web_fetch", _) => false,
             (n, _) if self.ext.tool(n).is_some() => !(self.ext.tool(n).is_some_and(|t| t.readonly) || self.allow.contains(&format!("tool:{n}"))),
+            (n, _) if host::get().tool(n).is_some() => !(host::get().tool(n).is_some_and(|t| t.readonly) || self.allow.contains(&format!("tool:{n}"))),
             _ => true,
         };
         if !needs {
@@ -749,7 +1029,7 @@ impl Agent {
                 let h = host(tools::s(input, "url"));
                 (format!("always allow {h}"), Some(format!("fetch:{h}")))
             }
-            n if self.ext.tool(n).is_some() => (format!("always allow {n}"), Some(format!("tool:{n}"))),
+            n if self.ext.tool(n).is_some() || host::get().tool(n).is_some() => (format!("always allow {n}"), Some(format!("tool:{n}"))),
             _ => ("allow all edits this session".into(), None),
         };
         let (tx, rx) = mpsc::channel();
@@ -788,6 +1068,13 @@ impl Agent {
             self.note(Level::Dim, "Nothing to compact.");
             return;
         }
+        let h = host::get();
+        let answers = h.intercept("session_before_compact", json!({"instructions": focus, "messages": self.session.messages.len()}), |r| r["cancel"].as_bool().unwrap_or(false));
+        if let Some((ext, _)) = answers.iter().find(|(_, r)| r["cancel"].as_bool().unwrap_or(false)) {
+            self.note(Level::Dim, format!("Compaction cancelled by extension {ext}."));
+            return;
+        }
+        h.emit("session_compact", json!({"instructions": focus}));
         crate::INTERRUPT.store(false, Ordering::Relaxed);
         let mut prompt = COMPACT_PROMPT.to_string();
         if !focus.trim().is_empty() {
@@ -864,8 +1151,17 @@ impl Agent {
         crate::INTERRUPT.store(false, Ordering::Relaxed);
         self.send(Ev::Tool { header: format!("$ {cmd}"), preview: String::new() });
         self.send(Ev::Busy(Some("running".into())));
+        // an extension may run it instead (e.g. remotely) and return the output
+        let answers = host::get().intercept("user_bash", json!({"command": cmd, "cwd": self.cwd.display().to_string()}), |r| r.get("output").is_some() || r["result"].get("output").is_some());
+        let taken = answers.iter().find_map(|(_, r)| {
+            let o = if r.get("output").is_some() { r } else { &r["result"] };
+            o["output"].as_str().map(|s| (s.to_string(), o["exit_code"].as_i64().or(o["exitCode"].as_i64()).unwrap_or(0) as i32))
+        });
         let emit = &mut self.emit;
-        let res = tools::exec(cmd, 600, &self.cwd, &mut |t| emit(Ev::ToolOutput(t)));
+        let res = match taken {
+            Some((out, code)) => Ok((out, Some(code), false)),
+            None => tools::exec(cmd, 600, &self.cwd, &mut |t| emit(Ev::ToolOutput(t))),
+        };
         match res {
             Ok((out, code, _)) => {
                 let lines: Vec<&str> = out.trim_end().lines().collect();
@@ -967,9 +1263,11 @@ impl Agent {
     fn switch_model(&mut self, spec: &str) {
         match self.cfg.resolve(spec, Some(&self.provider.name.clone())) {
             Ok((p, m)) => {
+                let previous = self.spec();
                 self.provider = p;
                 self.model = m;
                 self.session.model = self.spec();
+                host::get().emit("model_select", json!({"model": self.spec(), "previous": previous}));
                 self.refresh_ctx();
                 let s = self.spec();
                 let _ = config::edit_config(|c| {
@@ -1054,6 +1352,8 @@ impl Agent {
             extra_body: None,
             custom: true,
             watts: self.cfg.provider(&name).and_then(|p| p.watts),
+            models_url: None,
+            subscription: false,
         };
         self.send(Ev::Busy(Some(format!("connecting to {url}"))));
         match llm::list_models(&probe, 8) {
@@ -1098,20 +1398,35 @@ impl Agent {
     fn login(&mut self, arg: &str) {
         let mut parts = arg.split_whitespace();
         let Some(name) = parts.next() else {
+            let items = vec![
+                ("Subscription   a monthly plan (OpenCode Go)".to_string(), "/login subscription".to_string()),
+                ("API key        pay per token, or the key of your own server".to_string(), "/login api".to_string()),
+            ];
+            self.send(Ev::Pick { title: "How do you want to sign in?".into(), items });
+            return;
+        };
+        if name == "subscription" {
+            let items = config::SUBSCRIPTIONS
+                .iter()
+                .map(|(prov, plan, what, _)| {
+                    let st = self.cfg.provider(prov).map(|p| p.key_source()).unwrap_or("not set");
+                    (format!("{plan:<14} {what} · {st}"), format!("/login {prov}"))
+                })
+                .collect();
+            self.send(Ev::Pick { title: "Which subscription?".into(), items });
+            return;
+        }
+        if name == "api" {
             let items = self
                 .cfg
                 .providers
                 .iter()
-                .filter(|p| p.key_env.is_some() || p.custom)
+                .filter(|p| !p.subscription)
                 .map(|p| (format!("{:<12} {}", p.name, p.key_source()), format!("/login {}", p.name)))
-                .chain(web::PROVIDERS.iter().filter(|w| !w.1.is_empty()).map(|w| {
-                    let st = if web::key(w.0).is_some() { "web search · key set" } else { "web search" };
-                    (format!("{:<12} {st}", w.0), format!("/login {}", w.0))
-                }))
                 .collect();
             self.send(Ev::Pick { title: "Log in to which provider?".into(), items });
             return;
-        };
+        }
         if web::needs_key(name) && self.cfg.provider(name).is_none() {
             self.login_search(name, parts.next());
             return;
@@ -1128,7 +1443,14 @@ impl Agent {
                 "gemini" => " (aistudio.google.com/apikey)",
                 _ => "",
             };
-            self.send(Ev::Input { title: format!("Paste your {name} API key{hint}"), secret: true, prefix: format!("/login {name} ") });
+            let title = if let Some((_, plan, _, from)) = config::SUBSCRIPTIONS.iter().find(|s| s.0 == name) {
+                format!("Paste your {plan} API key ({from})")
+            } else if prov.key_env.is_none() {
+                format!("Paste {name}'s API key (only if the server requires one, e.g. llama-server --api-key)")
+            } else {
+                format!("Paste your {name} API key{hint}")
+            };
+            self.send(Ev::Input { title, secret: true, prefix: format!("/login {name} ") });
             return;
         };
         let mut test = prov.clone();
@@ -1156,7 +1478,8 @@ impl Agent {
             Err(e) => self.note(Level::Warn, format!("Saved, but couldn't verify the key: {}", term::clip(&e, 120))),
         }
         if self.provider.name != name {
-            self.note(Level::Dim, format!("Use /model to switch to a {name} model."));
+            // straight on to choosing one of its models
+            self.model_picker(Some(name));
         }
     }
 
@@ -1275,9 +1598,19 @@ impl Agent {
                 for c in &self.ext.commands {
                     s.push_str(&format!("  /{:<11} {}\n", c.name, c.description));
                 }
+                for c in host::get().reg.lock().unwrap().commands.iter() {
+                    s.push_str(&format!("  /{:<11} {}  ({})\n", c.name, c.description, c.ext));
+                }
+                let keys = host::get().reg.lock().unwrap().shortcuts.clone();
+                if !keys.is_empty() {
+                    s.push_str("\nExtension shortcuts:\n");
+                    for k in keys {
+                        s.push_str(&format!("  {:<12} {}  ({})\n", k.key, k.description, k.ext));
+                    }
+                }
                 s.push('\n');
                 s.push_str(HELP_KEYS);
-                self.note(Level::Info, s);
+                self.send(Ev::Panel { title: "Help".into(), text: s });
             }
             "/model" | "/models" => {
                 if arg.is_empty() || cmd == "/models" {
@@ -1304,6 +1637,7 @@ impl Agent {
                         c.insert("effort".into(), json!(arg));
                     });
                     self.note(Level::Dim, format!("effort → {arg}"));
+                    host::get().emit("thinking_level_select", json!({"level": arg}));
                 }
                 _ => self.note(Level::Error, "effort must be low, medium, high, xhigh or max"),
             },
@@ -1384,7 +1718,7 @@ impl Agent {
                 if self.unpriced > 0 {
                     s.push_str(&format!("\n({} request{} couldn't be priced and aren't included)", self.unpriced, if self.unpriced == 1 { "" } else { "s" }));
                 }
-                self.note(Level::Info, s);
+                self.send(Ev::Panel { title: "Cost".into(), text: s });
             }
             "/init" => {
                 let p = "Analyze this codebase and write an AGENTS.md at the project root for future coding agents: how to build, test, lint and run it; a brief architecture overview; and conventions that aren't obvious from the code. Keep it short and specific. If AGENTS.md or CLAUDE.md already exists, improve it instead.";
@@ -1395,7 +1729,9 @@ impl Agent {
             "/reload" => self.reload_ext(true, false),
             "/extensions" | "/ext" => self.list_ext(),
             "/trust" => self.trust(arg),
+            "/theme" => self.theme(arg),
             c if self.ext.command(&c[1..]).is_some() => self.run_ext_command(&c[1..], arg, line),
+            c if host::get().command(&c[1..]).is_some() => self.run_host_command(&c[1..], arg),
             _ => self.note(Level::Error, format!("unknown command {cmd} (try /help)")),
         }
     }
@@ -1423,25 +1759,61 @@ impl Agent {
             t.extend(web::definitions());
         }
         t.extend(self.ext.definitions());
+        let reg = host::get().reg.lock().unwrap().clone();
+        t.extend(reg.tools.iter().map(|x| json!({"name": x.name, "description": x.description, "input_schema": x.schema})));
+        if let Some(active) = &self.active_tools {
+            t.retain(|d| d["name"].as_str().is_some_and(|n| active.iter().any(|a| a == n)));
+        }
         self.tools = t;
-        self.system = format!("{}{}", self.base_system, self.ext.prompt(&self.cwd));
+        let mut extra = String::new();
+        for x in reg.tools.iter().filter(|x| !x.prompt.is_empty()) {
+            extra.push_str(&format!("- {}: {}\n", x.name, x.prompt));
+        }
+        if !extra.is_empty() {
+            extra = format!("\n# Notes on extension tools\n{extra}");
+        }
+        self.system = format!("{}{}{extra}", self.base_system, self.ext.prompt(&self.cwd));
     }
 
     /// Reload extensions when their files changed (always when `force`), and say what changed.
     pub fn reload_ext(&mut self, force: bool, quiet: bool) {
+        let h = host::get();
+        let ver = h.version.load(Ordering::Relaxed);
         if !force && ext::stamp(&self.cwd) == self.ext.stamp {
+            if ver != self.host_ver {
+                // an extension registered or dropped something
+                self.host_ver = ver;
+                self.refresh_tools();
+                let cmds = self.command_list();
+                self.send(Ev::Commands(cmds));
+            }
             return;
         }
-        let before = self.ext.names();
+        let mut before = self.ext.names();
+        before.extend(h.names().into_iter().map(|n| format!("extension {n}")));
         let old_problems = std::mem::take(&mut self.ext.problems);
+        let had_programs = !h.names().is_empty();
         self.ext = ext::load(&self.cwd);
+        // restart the extension programs (their files, or files they read, may have changed)
+        let has_programs = ext::extension_dirs(&self.cwd).iter().any(|d| !host::discover(d).is_empty());
+        if force || had_programs || has_programs {
+            h.stop_all();
+            h.start_all(&ext::extension_dirs(&self.cwd));
+            self.ext.stamp = ext::stamp(&self.cwd);
+            h.emit("session_start", json!({"reason": "reload"}));
+            for p in h.problems.lock().unwrap().clone() {
+                self.note(Level::Warn, format!("extension failed to start: {p}"));
+            }
+        }
+        self.host_ver = h.version.load(Ordering::Relaxed);
         self.refresh_tools();
-        let cmds = self.ext.commands.iter().map(|c| (format!("/{}", c.name), c.description.clone())).collect();
+        let cmds = self.command_list();
         self.send(Ev::Commands(cmds));
         if quiet {
             return;
         }
-        let after = self.ext.names();
+        let mut after = self.ext.names();
+        after.extend(h.names().into_iter().map(|n| format!("extension {n}")));
         let mut changes: Vec<String> = after.iter().filter(|n| !before.contains(n)).map(|n| format!("+ {n}")).collect();
         changes.extend(before.iter().filter(|n| !after.contains(n)).map(|n| format!("− {n}")));
         if !changes.is_empty() {
@@ -1497,7 +1869,7 @@ impl Agent {
             Some((p, false)) => s.push_str(&format!(" ({} is not trusted: /trust)", short(p))),
             None => {}
         }
-        s.push_str(" · tools/ commands/ hooks/ skills/");
+        s.push_str(" · tools/ commands/ hooks/ skills/ extensions/");
         let shared: Vec<String> = ext::shared_skill_dirs(&self.cwd).iter().map(|d| short(d)).collect();
         if !shared.is_empty() {
             s.push_str(&format!("\nShared skills (npx skills) from {}", shared.join(", ")));
@@ -1521,6 +1893,22 @@ impl Agent {
             any = true;
             s.push_str(&format!("\n  skill   {}: {}  {}", k.name, term::clip(&k.description, 60), short(&k.path)));
         }
+        let h = host::get();
+        let reg = h.reg.lock().unwrap().clone();
+        for e in h.running() {
+            any = true;
+            let mut what: Vec<String> = reg.commands.iter().filter(|c| c.ext == e.name).map(|c| format!("/{}", c.name)).collect();
+            what.extend(reg.tools.iter().filter(|t| t.ext == e.name).map(|t| format!("tool {}", t.name)));
+            what.extend(reg.shortcuts.iter().filter(|k| k.ext == e.name).map(|k| k.key.clone()));
+            let subs = e.subs.lock().unwrap().len();
+            if subs > 0 {
+                what.push(format!("{subs} event{}", if subs == 1 { "" } else { "s" }));
+            }
+            s.push_str(&format!("\n  program {}: {}  {}", e.name, if what.is_empty() { "running".into() } else { what.join(", ") }, short(&e.path)));
+        }
+        for p in h.problems.lock().unwrap().iter() {
+            s.push_str(&format!("\n  ⚠ {p}"));
+        }
         if !any {
             s.push_str("\nNone yet. Ask me to make one, e.g. \"make yourself a tool that shows the CPU temperature\".");
         }
@@ -1535,7 +1923,7 @@ impl Agent {
             "Claude's built-in server-side search".to_string()
         };
         s.push_str(&format!("\n\nWeb search: {search} (/search to change)"));
-        self.note(Level::Info, s);
+        self.send(Ev::Panel { title: "Extensions".into(), text: s });
     }
 
     /// `/search [provider [url] | auto | off | on]`
@@ -1563,6 +1951,10 @@ impl Agent {
         };
         let url = parts.next();
         match choice {
+            "key" => match url {
+                Some(name) if web::needs_key(name) => self.login_search(name, parts.next()),
+                _ => self.note(Level::Error, "usage: /search key <provider> [key], e.g. /search key brave"),
+            },
             "off" | "on" => {
                 let on = choice == "on";
                 let _ = config::edit_config(|c| {
@@ -1630,7 +2022,7 @@ impl Agent {
             self.send(Ev::Input {
                 title: format!("Paste your {name} API key ({})", web::signup(name)),
                 secret: true,
-                prefix: format!("/login {name} "),
+                prefix: format!("/search key {name} "),
             });
             return;
         };
@@ -1755,6 +2147,71 @@ impl Agent {
         }
     }
 
+    /// Slash commands from extension files and extension programs, for completion.
+    fn command_list(&self) -> Vec<(String, String)> {
+        let mut v: Vec<(String, String)> = self.ext.commands.iter().map(|c| (format!("/{}", c.name), c.description.clone())).collect();
+        for c in host::get().reg.lock().unwrap().commands.iter() {
+            if !v.iter().any(|(n, _)| n[1..] == c.name) {
+                v.push((format!("/{}", c.name), c.description.clone()));
+            }
+        }
+        v
+    }
+
+    fn run_host_command(&mut self, name: &str, arg: &str) {
+        let Some(c) = host::get().command(name) else { return };
+        crate::INTERRUPT.store(false, Ordering::Relaxed);
+        self.send(Ev::Busy(Some(format!("/{name}"))));
+        if let Err(e) = host::get().run_command(&c, arg) {
+            if e != "interrupted" {
+                self.note(Level::Error, format!("/{name}: {e}"));
+            }
+        }
+    }
+
+    fn theme_picker(&mut self, title: &str) {
+        let cur = crate::theme::current().name;
+        let mut items: Vec<(String, String)> = crate::theme::list()
+            .into_iter()
+            .map(|(n, d)| (format!("{} {n:<10} {d}", if n == cur { "●" } else { " " }), format!("/theme {n}")))
+            .collect();
+        items.push(("✎ Design my own with nib…".into(), "/theme create".into()));
+        self.send(Ev::ThemePick { title: title.into(), items });
+    }
+
+    /// /theme: pick, switch, or design one with the model.
+    fn theme(&mut self, arg: &str) {
+        let (a, rest) = arg.split_once(' ').map(|(a, r)| (a, r.trim())).unwrap_or((arg, ""));
+        match a {
+            "" => self.theme_picker("Theme · ↑↓ to preview"),
+            "create" | "new" | "design" => {
+                let wish = if rest.is_empty() {
+                    "Ask me what I'd like first (mood, a few colors I like, and whether my terminal background is dark or light), in one short message. Then write it.".to_string()
+                } else {
+                    format!("Here's what I'd like: {rest}")
+                };
+                let p = format!(
+                    "Help me design a color theme for nib. {wish} Follow the theme instructions in your system prompt: write the file, tell me to switch to it with /theme <name>, and refine it with me."
+                );
+                self.send(Ev::User("/theme create".into()));
+                self.turn(&p);
+            }
+            name => match crate::theme::set(name) {
+                Ok(problems) => {
+                    crate::theme::save(name);
+                    self.cfg.theme = Some(name.to_string());
+                    self.send(Ev::Theme);
+                    host::get().theme_changed();
+                    self.note(Level::Dim, format!("theme → {name}"));
+                    for p in problems {
+                        self.note(Level::Warn, format!("theme {name}: {p}"));
+                    }
+                }
+                Err(e) => self.note(Level::Error, e),
+            },
+        }
+    }
+
     /// Run every hook for `event`; returns (exit code, output, hook file name) for each.
     fn run_hooks(&mut self, event: &str, payload: Value) -> Vec<(Option<i32>, String, String)> {
         let paths: Vec<PathBuf> = self.ext.hooks(event).cloned().collect();
@@ -1866,6 +2323,8 @@ pub fn plain_emitter() -> Emit {
                 term::warn("  denied: permission needed (run interactively, or pass --auto-edit / --yolo)");
                 let _ = reply.send(Some("n".into()));
             }
+            Ev::Panel { text, .. } => eprintln!("{text}"),
+            Ev::Custom(s) => eprintln!("{s}"),
             _ => {}
         }
     })

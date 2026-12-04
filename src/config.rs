@@ -24,6 +24,10 @@ pub struct Provider {
     pub custom: bool,
     /// GPU power draw while generating, for local models.
     pub watts: Option<f64>,
+    /// Where the model list lives, if not at <base_url>/models.
+    pub models_url: Option<String>,
+    /// A flat-rate plan rather than pay-per-token (requests aren't costed).
+    pub subscription: bool,
 }
 
 impl Provider {
@@ -42,7 +46,7 @@ impl Provider {
         } else if self.api_key().is_some() {
             "from environment"
         } else if self.key_env.is_none() {
-            "no key needed"
+            "key optional"
         } else {
             "not set"
         }
@@ -65,7 +69,26 @@ const BUILTIN: &[(&str, Kind, &str, &str, &str)] = &[
     ("mistral", Kind::OpenAi, "https://api.mistral.ai/v1", "MISTRAL_API_KEY", ""),
     ("ollama", Kind::OpenAi, "http://localhost:11434/v1", "", ""),
     ("llamacpp", Kind::OpenAi, "http://localhost:8080/v1", "", ""),
+    ("opencode-go", Kind::OpenAi, "https://opencode.ai/inference/go/openai/v1", "OPENCODE_API_KEY", ""),
 ];
+
+/// Subscriptions /login offers: (provider, plan name, what it is, where to get a key).
+pub const SUBSCRIPTIONS: &[(&str, &str, &str, &str)] = &[(
+    "opencode-go",
+    "OpenCode Go",
+    "low-cost monthly plan for open coding models",
+    "opencode.ai/console → Account → Personal API keys",
+)];
+
+/// Extra setup for built-in providers that need more than a URL and a key.
+fn builtin_extras(p: &mut Provider) {
+    if p.name == "opencode-go" {
+        // Go routes and caches by conversation: one stable id per session
+        p.headers.push(("x-opencode-session".into(), "ses_{session}".into()));
+        p.models_url = Some("https://opencode.ai/inference/go/v1/models".into());
+        p.subscription = true;
+    }
+}
 
 pub struct Config {
     pub providers: Vec<Provider>,
@@ -84,6 +107,10 @@ pub struct Config {
     /// Web search provider for the client-side web_search tool; None/"auto" = pick one.
     pub search: Option<String>,
     pub searxng_url: Option<String>,
+    /// Color theme; None until the user picks one (nib asks on first start).
+    pub theme: Option<String>,
+    /// Name the terminal tab after the conversation (with a spinner while working).
+    pub terminal_title: bool,
 }
 
 /// A key stored with /login (also used for search providers).
@@ -176,6 +203,12 @@ impl Config {
                 extra_body: None,
                 custom: false,
                 watts: None,
+                models_url: None,
+                subscription: false,
+            })
+            .map(|mut p| {
+                builtin_extras(&mut p);
+                p
             })
             .collect();
         let raw = read_json("config.json")?;
@@ -195,6 +228,8 @@ impl Config {
                         extra_body: None,
                         custom: true,
                         watts: None,
+                        models_url: None,
+                        subscription: false,
                     },
                 };
                 if let Some(k) = p.get("kind").and_then(|v| v.as_str()) {
@@ -214,7 +249,16 @@ impl Config {
                     prov.default_model = Some(m.to_string());
                 }
                 if let Some(h) = p.get("headers").and_then(|v| v.as_object()) {
-                    prov.headers = h.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect();
+                    for (k, v) in h.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))) {
+                        prov.headers.retain(|(x, _)| !x.eq_ignore_ascii_case(&k));
+                        prov.headers.push((k, v));
+                    }
+                }
+                if let Some(u) = p.get("models_url").and_then(|v| v.as_str()) {
+                    prov.models_url = Some(u.to_string());
+                }
+                if let Some(b) = p.get("subscription").and_then(|v| v.as_bool()) {
+                    prov.subscription = b;
                 }
                 if let Some(w) = p.get("watts").and_then(|v| v.as_f64()) {
                     prov.watts = Some(w);
@@ -257,6 +301,8 @@ impl Config {
             usd_per_kwh: raw.get("usd_per_kwh").and_then(|v| v.as_f64()),
             search: s("search"),
             searxng_url: s("searxng_url"),
+            theme: s("theme"),
+            terminal_title: raw.get("terminal_title").and_then(|v| v.as_bool()).unwrap_or(true),
             autocompact: match raw.get("autocompact") {
                 Some(Value::Bool(false)) => None,
                 Some(v) => v.as_f64().filter(|p| *p >= 10.0 && *p <= 99.0).map(|p| p / 100.0).or(Some(0.8)),
@@ -339,5 +385,53 @@ pub fn context_window(kind: Kind, model: &str) -> u64 {
         Kind::Anthropic => 1_000_000,
         Kind::OpenAi if model.contains("gemini") => 1_000_000,
         Kind::OpenAi => 128_000,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opencode_go_is_a_subscription_with_a_session_header() {
+        let mut p = Provider {
+            name: "opencode-go".into(),
+            kind: Kind::OpenAi,
+            base_url: String::new(),
+            key_env: Some("OPENCODE_API_KEY".into()),
+            key: None,
+            default_model: None,
+            headers: vec![],
+            extra_body: None,
+            custom: false,
+            watts: None,
+            models_url: None,
+            subscription: false,
+        };
+        builtin_extras(&mut p);
+        assert!(p.subscription);
+        assert!(p.headers.iter().any(|(k, v)| k == "x-opencode-session" && v == "ses_{session}"));
+        assert_eq!(p.models_url.as_deref(), Some("https://opencode.ai/inference/go/v1/models"));
+        assert!(SUBSCRIPTIONS.iter().any(|s| s.0 == "opencode-go"));
+    }
+
+    #[test]
+    fn keyless_servers_say_the_key_is_optional() {
+        let p = Provider {
+            name: "llamacpp".into(),
+            kind: Kind::OpenAi,
+            base_url: "http://localhost:8080/v1".into(),
+            key_env: None,
+            key: None,
+            default_model: None,
+            headers: vec![],
+            extra_body: None,
+            custom: false,
+            watts: None,
+            models_url: None,
+            subscription: false,
+        };
+        assert_eq!(p.key_source(), "key optional");
+        assert!(p.usable());
     }
 }

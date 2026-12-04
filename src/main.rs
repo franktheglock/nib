@@ -3,10 +3,12 @@
 mod agent;
 mod config;
 mod ext;
+mod host;
 mod llm;
 mod pricing;
 mod session;
 mod term;
+mod theme;
 mod tools;
 mod tui;
 mod web;
@@ -161,6 +163,10 @@ fn main() {
         ext: Default::default(),
         inbox: None,
         deferred: Default::default(),
+        host_ver: 0,
+        active_tools: None,
+        session_name: String::new(),
+        idle: true,
         session: Session::new(&cwd_s, &spec),
         last_usage: Default::default(),
         pending: vec![],
@@ -173,8 +179,14 @@ fn main() {
         cfg,
     };
 
+    if let Some(t) = agent.cfg.theme.clone() {
+        if let Err(e) = theme::set(&t) {
+            term::warn(&format!("theme {t}: {e}"));
+        }
+    }
     agent.ext = ext::load(&agent.cwd);
-    agent.refresh_tools();
+    let host = host::get();
+    tui::TITLE.store(agent.cfg.terminal_title, Ordering::Relaxed);
 
     if print {
         term::PRINT_MODE.store(true, Ordering::Relaxed);
@@ -185,21 +197,31 @@ fn main() {
             term::error("nothing to do: give a prompt (nib -p \"...\")");
             std::process::exit(2);
         };
+        host.start_all(&ext::extension_dirs(&agent.cwd));
+        agent.refresh_tools();
+        host.emit("session_start", serde_json::json!({"reason": "startup"}));
         agent.refresh_ctx();
         agent.handle(&p);
+        host.stop_all();
         return;
     }
 
     // Interactive: the agent runs on its own thread and talks to the TUI over channels.
     let (ev_tx, ev_rx) = mpsc::channel();
+    host.set_ui(Some(ev_tx.clone()));
     agent.emit = Box::new(move |ev| {
         let _ = ev_tx.send(ev);
     });
-    let (cmd_tx, cmd_rx) = mpsc::channel::<String>();
+    let (cmd_tx, cmd_rx) = mpsc::channel::<host::In>();
+    host.set_inbox(Some(cmd_tx.clone()));
     let resume_id = continued.map(|s| s.id);
     let pick_resume = args.resume;
     let worker = std::thread::spawn(move || {
         agent.inbox = Some(cmd_rx);
+        host.start_all(&ext::extension_dirs(&agent.cwd));
+        // starting them can add files (the JS SDK under node_modules/): don't treat that as a change
+        agent.ext.stamp = ext::stamp(&agent.cwd);
+        host.emit("session_start", serde_json::json!({"reason": "startup"}));
         agent.welcome();
         if let Some(id) = resume_id {
             agent.handle(&format!("/resume {id}"));
@@ -209,8 +231,8 @@ fn main() {
         if let Some(p) = prompt {
             agent.handle(&p);
         }
-        while let Some(line) = agent.next_input() {
-            agent.handle(&line);
+        while let Some(i) = agent.next_input() {
+            agent.handle_in(i);
         }
         agent.session.save();
         (agent.session.id.clone(), agent.session.messages.len())
@@ -219,6 +241,9 @@ fn main() {
         term::error(&format!("terminal error: {e}"));
     }
     INTERRUPT.store(true, Ordering::Relaxed);
+    host.set_ui(None);
+    host.set_inbox(None);
+    host.stop_all();
     let t0 = Instant::now();
     while !worker.is_finished() && t0.elapsed() < Duration::from_secs(3) {
         std::thread::sleep(Duration::from_millis(20));
