@@ -407,6 +407,8 @@ struct Completion {
     desc: String,
     is_cmd: bool,
     is_dir: bool,
+    /// Shown for a command whose arguments are being typed: display only, takes no keys.
+    hint: bool,
 }
 
 struct App {
@@ -714,14 +716,20 @@ impl App {
             return vec![];
         }
         let before = &self.input.buf[..self.input.cur];
+        let cmds = || COMMANDS.iter().map(|(c, d)| (*c, *d)).chain(self.ext_cmds.iter().map(|(c, d)| (c.as_str(), d.as_str())));
         if before.starts_with('/') && !before.contains(char::is_whitespace) {
-            return COMMANDS
-                .iter()
-                .map(|(c, d)| (*c, *d))
-                .chain(self.ext_cmds.iter().map(|(c, d)| (c.as_str(), d.as_str())))
-                .filter(|(c, _)| c.starts_with(before) && *c != before)
-                .map(|(c, d)| Completion { start: 0, replacement: c.to_string(), label: c.to_string(), desc: d.to_string(), is_cmd: true, is_dir: false })
+            // a fully typed command stays listed (first, so it's selected): it still reads as a command
+            let mut v: Vec<Completion> = cmds()
+                .filter(|(c, _)| c.starts_with(before))
+                .map(|(c, d)| Completion { start: 0, replacement: c.to_string(), label: c.to_string(), desc: d.to_string(), is_cmd: true, is_dir: false, hint: false })
                 .collect();
+            v.sort_by_key(|c| c.label != before);
+            return v;
+        }
+        if let Some((word, _)) = self.input.buf.split_once(char::is_whitespace).filter(|(w, _)| w.starts_with('/') && !self.input.buf.contains('\n')) {
+            if let Some((c, d)) = cmds().find(|(c, _)| *c == word) {
+                return vec![Completion { start: 0, replacement: String::new(), label: c.to_string(), desc: d.to_string(), is_cmd: true, is_dir: false, hint: true }];
+            }
         }
         let start = before.rfind(char::is_whitespace).map(|i| i + 1).unwrap_or(0);
         let Some(path) = before[start..].strip_prefix('@') else { return vec![] };
@@ -744,7 +752,7 @@ impl App {
             .take(40)
             .map(|(is_dir, n)| {
                 let rep = format!("@{dir}{n}{}", if is_dir { "/" } else { "" });
-                Completion { start, label: rep.clone(), replacement: rep, desc: String::new(), is_cmd: false, is_dir }
+                Completion { start, label: rep.clone(), replacement: rep, desc: String::new(), is_cmd: false, is_dir, hint: false }
             })
             .collect()
     }
@@ -922,7 +930,7 @@ impl App {
         }
 
         let comps = self.completions();
-        let popup = !comps.is_empty();
+        let popup = comps.first().is_some_and(|c| !c.hint);
         match k.code {
             KeyCode::Esc => {
                 if self.prompt.take().is_some() {
