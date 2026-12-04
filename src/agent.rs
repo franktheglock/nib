@@ -1725,7 +1725,7 @@ impl Agent {
                 );
                 if self.session.list_cost > 0.0 {
                     s.push_str(&format!(
-                        "\nWould have cost ${:.4} at pay-as-you-go prices (your subscription covered it)",
+                        "\nWould have cost ${:.4} at pay-as-you-go prices",
                         self.session.list_cost
                     ));
                 } else if matches!(self.priced(), Priced::Subscription(_)) {
