@@ -30,8 +30,9 @@ pub enum Priced {
     Energy { watts: f64, usd_per_kwh: f64 },
     /// Local model, no power settings.
     Free,
-    /// A flat-rate plan: nothing per request.
-    Subscription,
+    /// A flat-rate plan: nothing per request. Holds the model's pay-as-you-go price, if
+    /// known, to show what the plan saved.
+    Subscription(Option<Box<Priced>>),
     Unknown(String),
 }
 
@@ -41,8 +42,16 @@ impl Priced {
             Priced::Rates { rates, .. } => Some(cost(rates, u)),
             Priced::Reported(list) => u.reported.or_else(|| list.as_ref().map(|r| cost(r, u))),
             Priced::Energy { watts, usd_per_kwh } => Some(watts * u.secs / 3600.0 / 1000.0 * usd_per_kwh),
-            Priced::Free | Priced::Subscription => Some(0.0),
+            Priced::Free | Priced::Subscription(_) => Some(0.0),
             Priced::Unknown(_) => None,
+        }
+    }
+
+    /// For a subscription: what a request would have cost at pay-as-you-go prices.
+    pub fn list_cost(&self, u: &Usage) -> Option<f64> {
+        match self {
+            Priced::Subscription(Some(list)) => list.cost(u),
+            _ => None,
         }
     }
 
@@ -67,7 +76,8 @@ impl Priced {
                 money(watts / 1000.0 * usd_per_kwh)
             ),
             Priced::Free => "free (local model) — set /power to count electricity".into(),
-            Priced::Subscription => "covered by your subscription (not billed per request)".into(),
+            Priced::Subscription(Some(list)) => format!("covered by your subscription; at pay-as-you-go prices: {}", list.describe()),
+            Priced::Subscription(None) => "covered by your subscription (no pay-as-you-go price found for this model)".into(),
             Priced::Unknown(why) => format!("unknown: {why}"),
         }
     }
@@ -361,7 +371,16 @@ pub fn is_local(p: &Provider) -> bool {
 /// Work out how `provider:model` is billed. Does network I/O (cached); call off the UI thread.
 pub fn lookup(p: &Provider, model: &str, usd_per_kwh: Option<f64>) -> Priced {
     if p.subscription {
-        return Priced::Subscription;
+        // what the same model costs when paid per token, to show what the plan is worth
+        let list = match anthropic(model.rsplit('/').next().unwrap_or(model)) {
+            Some(rates) => Priced::Rates { rates, source: "Anthropic price list (built in)".into() },
+            None => {
+                let mut q = p.clone();
+                q.subscription = false;
+                lookup(&q, model, None)
+            }
+        };
+        return Priced::Subscription(matches!(list, Priced::Rates { .. }).then(|| Box::new(list)));
     }
     if p.kind == Kind::Anthropic && p.base_url.contains("api.anthropic.com") {
         return match anthropic(model) {
@@ -430,6 +449,17 @@ mod tests {
         let h = anthropic("claude-haiku-5-5").unwrap();
         assert!((cost(&h, &u(100_000, 0)) - 0.01).abs() < 1e-9);
         assert!((cost(&h, &u(200_000, 0)) - 0.10).abs() < 1e-9);
+    }
+
+    #[test]
+    fn subscriptions_cost_nothing_but_know_the_list_price() {
+        let rates = serde_json::json!({"prompt": "0.000003", "completion": "0.000015"});
+        let p = Priced::Subscription(Some(Box::new(Priced::Rates { rates, source: String::new() })));
+        let u = Usage { input: 1_000_000, output: 100_000, ..Default::default() };
+        assert_eq!(p.cost(&u), Some(0.0));
+        let list = p.list_cost(&u).unwrap();
+        assert!((list - 4.5).abs() < 1e-9, "{list}");
+        assert_eq!(Priced::Subscription(None).list_cost(&u), None);
     }
 
     #[test]

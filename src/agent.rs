@@ -336,7 +336,13 @@ impl Agent {
             cost: self.session.cost,
             cost_note: match self.price.lock().unwrap().as_ref() {
                 Some((s, Priced::Free)) if *s == self.spec() => "free".into(),
-                Some((s, Priced::Subscription)) if *s == self.spec() => "subscription".into(),
+                Some((s, Priced::Subscription(_))) if *s == self.spec() => {
+                    if self.session.list_cost > 0.0 {
+                        format!("subscription · ≈{} pay-as-you-go", fmt_cost(self.session.list_cost))
+                    } else {
+                        "subscription".into()
+                    }
+                }
                 Some((s, Priced::Unknown(_))) if *s == self.spec() => "cost ?".into(),
                 _ => String::new(),
             },
@@ -711,6 +717,9 @@ impl Agent {
         match priced.cost(u) {
             Some(c) => self.session.cost += c,
             None => self.unpriced += 1,
+        }
+        if let Some(c) = priced.list_cost(u) {
+            self.session.list_cost += c;
         }
     }
 
@@ -1714,6 +1723,14 @@ impl Agent {
                     fmt_tokens(u.context()),
                     fmt_tokens(self.window()),
                 );
+                if self.session.list_cost > 0.0 {
+                    s.push_str(&format!(
+                        "\nWould have cost ${:.4} at pay-as-you-go prices (your subscription covered it)",
+                        self.session.list_cost
+                    ));
+                } else if matches!(self.priced(), Priced::Subscription(_)) {
+                    s.push_str("\nWould have cost: nothing yet to price");
+                }
                 s.push_str(&format!("\nPricing for {}: {}", self.spec(), self.priced().describe()));
                 if self.unpriced > 0 {
                     s.push_str(&format!("\n({} request{} couldn't be priced and aren't included)", self.unpriced, if self.unpriced == 1 { "" } else { "s" }));

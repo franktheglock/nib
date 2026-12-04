@@ -13,6 +13,8 @@ pub struct Session {
     pub model: String,
     pub created: u64,
     pub cost: f64,
+    /// What a subscription's requests would have cost at pay-as-you-go prices.
+    pub list_cost: f64,
     pub messages: Vec<Value>,
 }
 
@@ -55,6 +57,7 @@ impl Session {
             model: model.into(),
             created: t,
             cost: 0.0,
+            list_cost: 0.0,
             messages: vec![],
         }
     }
@@ -65,7 +68,7 @@ impl Session {
         }
         let head = json!({
             "id": self.id, "cwd": self.cwd, "model": self.model, "created": self.created,
-            "updated": now(), "cost": self.cost, "title": title(&self.messages),
+            "updated": now(), "cost": self.cost, "list_cost": self.list_cost, "title": title(&self.messages),
         })
         .to_string();
         let _ = std::fs::create_dir_all(dir());
@@ -96,12 +99,14 @@ impl Session {
             #[serde(default)]
             cost: f64,
             #[serde(default)]
+            list_cost: f64,
+            #[serde(default)]
             messages: Vec<Value>,
         }
         let path = dir().join(format!("{id}.json"));
         let f = std::fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let v: File = serde_json::from_reader(BufReader::new(f)).map_err(|e| e.to_string())?;
-        Ok(Session { id: id.into(), cwd: v.cwd, model: v.model, created: v.created, cost: v.cost, messages: v.messages })
+        Ok(Session { id: id.into(), cwd: v.cwd, model: v.model, created: v.created, cost: v.cost, list_cost: v.list_cost, messages: v.messages })
     }
 }
 
