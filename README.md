@@ -69,7 +69,7 @@ current tool call finishes), not after the whole turn. Commands typed meanwhile 
 | Command | |
 |---|---|
 | `/connect host:port [name]` | add a llama.cpp / Ollama / LM Studio / vLLM server, then pick a model |
-| `/login [provider] [key]` | sign in: pick **Subscription** (OpenCode Go) or **API key** (any provider, including a llama.cpp/Ollama server started with an API key); keys are validated and stored in `~/.config/nib/credentials.json`, mode 600 · `/logout` |
+| `/login [provider] [key]` | sign in: pick **Subscription** or **API key** (any provider, including a llama.cpp/Ollama server started with an API key); keys are validated and stored in `~/.config/nib/credentials.json`, mode 600 · `/logout` |
 | `/model [provider:model]` | model picker (shows context size and which llama.cpp models are loaded), or switch directly |
 | `/effort`, `/mode` | pickers, or `/effort high`, `/mode yolo` |
 | `/power [watts] [$/kWh]` | local models: count electricity (`/power 350 0.15`, `/power off`) |

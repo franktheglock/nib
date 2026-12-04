@@ -21,7 +21,7 @@ use std::time::Instant;
 pub const COMMANDS: &[(&str, &str)] = &[
     ("/model", "switch model (opens a picker; or /model provider:model)"),
     ("/connect", "connect a llama.cpp / Ollama / OpenAI-compatible server: /connect host:port"),
-    ("/login", "sign in: a subscription (OpenCode Go) or an API key"),
+    ("/login", "sign in with a subscription or an API key"),
     ("/logout", "forget a stored API key"),
     ("/effort", "reasoning effort: low | medium | high | xhigh | max"),
     ("/autocompact", "compact the context automatically at N% full: /autocompact 70 | off"),
@@ -1408,7 +1408,7 @@ impl Agent {
         let mut parts = arg.split_whitespace();
         let Some(name) = parts.next() else {
             let items = vec![
-                ("Subscription   a monthly plan (OpenCode Go)".to_string(), "/login subscription".to_string()),
+                ("Subscription   a monthly plan".to_string(), "/login subscription".to_string()),
                 ("API key        pay per token, or the key of your own server".to_string(), "/login api".to_string()),
             ];
             self.send(Ev::Pick { title: "How do you want to sign in?".into(), items });
