@@ -31,11 +31,13 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/new", "start a new conversation (same as /clear)"),
     ("/resume", "resume an earlier conversation in this directory"),
     ("/cost", "token usage, cost and where prices come from"),
+    ("/usage", "how much of your subscription's limits you've used"),
     ("/power", "local models: GPU watts and electricity $/kWh, so cost counts power"),
     ("/search", "web search provider and its key: brave, tinyfish, tavily, exa, … or off"),
     ("/extensions", "list your tools, commands, hooks and skills (and any problems)"),
     ("/reload", "reload extensions now (they also reload automatically when files change)"),
     ("/trust", "allow this project's .nib/ extensions to load and run"),
+    ("/mcp", "MCP servers: their tools, status, and turning them on or off"),
     ("/theme", "color theme: pick one, or design your own with nib"),
     ("/update", "update nib to the latest release"),
     ("/thinking", "show/hide reasoning summaries"),
@@ -166,7 +168,7 @@ pub struct Agent {
     pub inbox: Option<mpsc::Receiver<In>>,
     /// Commands (and extension requests) that arrived mid-turn, run once the turn ends.
     pub deferred: std::collections::VecDeque<In>,
-    /// Registration version of the extension host last seen.
+    /// Registration version of the extension host and MCP servers last seen.
     pub host_ver: u64,
     /// Tools an extension narrowed the set to (None = all).
     pub active_tools: Option<Vec<String>>,
@@ -417,7 +419,7 @@ impl Agent {
                 format!("No API key for {}. Use /login to add one, or /connect to use a llama.cpp server.", self.provider.name),
             );
         }
-        self.host_ver = host::get().version.load(Ordering::Relaxed);
+        self.host_ver = ext_version();
         self.refresh_tools();
         let cmds = self.command_list();
         self.send(Ev::Commands(cmds));
@@ -441,6 +443,22 @@ impl Agent {
             }
         }
         self.emit_status();
+    }
+
+    /// Start MCP servers (in the background: their tools appear when they're ready).
+    pub fn start_mcp(&mut self) {
+        let m = crate::mcp::get();
+        m.sync(&self.cwd);
+        let untrusted = m.servers().iter().filter(|s| s.spec.untrusted).count();
+        if untrusted > 0 {
+            self.note(
+                Level::Warn,
+                format!("This project's .mcp.json lists {untrusted} MCP server{}. They run code, so they stay off until you trust them: /mcp trust", if untrusted == 1 { "" } else { "s" }),
+            );
+        }
+        for p in m.problems.lock().unwrap().clone() {
+            self.note(Level::Warn, format!("MCP: {p}"));
+        }
     }
 
     /// Entry point for everything the user submits.
@@ -953,6 +971,11 @@ impl Agent {
                     }
                     Err(e) => tools::Outcome { content: e.clone(), summary: e, is_error: true },
                 }
+            } else if let Some(t) = crate::mcp::get().tool(&name) {
+                match crate::mcp::get().call(&t, input) {
+                    Ok((content, is_error)) => tools::Outcome { summary: summarize(&content), content, is_error },
+                    Err(e) => tools::Outcome { content: format!("MCP error: {e}"), summary: e, is_error: true },
+                }
             } else if self.ext.tool(&name).is_some() {
                 self.ext_tool(&name, input)
             } else {
@@ -1014,6 +1037,14 @@ impl Agent {
             ("web_fetch", _) => false,
             (n, _) if self.ext.tool(n).is_some() => !(self.ext.tool(n).is_some_and(|t| t.readonly) || self.allow.contains(&format!("tool:{n}"))),
             (n, _) if host::get().tool(n).is_some() => !(host::get().tool(n).is_some_and(|t| t.readonly) || self.allow.contains(&format!("tool:{n}"))),
+            (n, _) if n.starts_with("mcp__") => {
+                // allowed by tool, or a whole server ("mcp__github" in allow)
+                let ok = self.allow.iter().any(|a| {
+                    let a = a.strip_prefix("tool:").unwrap_or(a);
+                    a.starts_with("mcp__") && (n == a || n.starts_with(&format!("{a}__")))
+                });
+                !(ok || crate::mcp::get().tool(n).is_some_and(|t| t.readonly))
+            }
             _ => true,
         };
         if !needs {
@@ -1040,6 +1071,7 @@ impl Agent {
                 (format!("always allow {h}"), Some(format!("fetch:{h}")))
             }
             n if self.ext.tool(n).is_some() || host::get().tool(n).is_some() => (format!("always allow {n}"), Some(format!("tool:{n}"))),
+            n if n.starts_with("mcp__") => (format!("always allow {}", crate::mcp::label(n).unwrap_or_else(|| n.to_string())), Some(format!("tool:{n}"))),
             _ => ("allow all edits this session".into(), None),
         };
         let (tx, rx) = mpsc::channel();
@@ -1712,7 +1744,9 @@ impl Agent {
                     }
                 }
             }
-            "/cost" | "/usage" => {
+            "/usage" => self.plan_usage(),
+            "/mcp" => self.mcp(arg),
+            "/cost" => {
                 let u = self.last_usage;
                 let mut s = format!(
                     "Session cost ${:.4}\nLast request: {} input · {} cached · {} cache-write · {} output\nContext: {} of {}",
@@ -1766,6 +1800,11 @@ impl Agent {
     }
 }
 
+/// Changes when extension programs or MCP servers add or drop tools.
+fn ext_version() -> u64 {
+    host::get().version.load(Ordering::Relaxed).wrapping_add(crate::mcp::get().version.load(Ordering::Relaxed))
+}
+
 /// Host part of a URL, for per-site fetch permissions.
 fn host(url: &str) -> String {
     let rest = url.split_once("://").map(|x| x.1).unwrap_or(url);
@@ -1790,6 +1829,7 @@ impl Agent {
         t.extend(self.ext.definitions());
         let reg = host::get().reg.lock().unwrap().clone();
         t.extend(reg.tools.iter().map(|x| json!({"name": x.name, "description": x.description, "input_schema": x.schema})));
+        t.extend(crate::mcp::get().definitions());
         if let Some(active) = &self.active_tools {
             t.retain(|d| d["name"].as_str().is_some_and(|n| active.iter().any(|a| a == n)));
         }
@@ -1801,13 +1841,13 @@ impl Agent {
         if !extra.is_empty() {
             extra = format!("\n# Notes on extension tools\n{extra}");
         }
-        self.system = format!("{}{}{extra}", self.base_system, self.ext.prompt(&self.cwd));
+        self.system = format!("{}{}{extra}{}", self.base_system, self.ext.prompt(&self.cwd), crate::mcp::get().prompt());
     }
 
     /// Reload extensions when their files changed (always when `force`), and say what changed.
     pub fn reload_ext(&mut self, force: bool, quiet: bool) {
         let h = host::get();
-        let ver = h.version.load(Ordering::Relaxed);
+        let ver = ext_version();
         if !force && ext::stamp(&self.cwd) == self.ext.stamp {
             if ver != self.host_ver {
                 // an extension registered or dropped something
@@ -1834,7 +1874,11 @@ impl Agent {
                 self.note(Level::Warn, format!("extension failed to start: {p}"));
             }
         }
-        self.host_ver = h.version.load(Ordering::Relaxed);
+        if force {
+            // servers whose settings changed restart; the rest keep running
+            crate::mcp::get().sync(&self.cwd);
+        }
+        self.host_ver = ext_version();
         self.refresh_tools();
         let cmds = self.command_list();
         self.send(Ev::Commands(cmds));
@@ -1953,6 +1997,194 @@ impl Agent {
         };
         s.push_str(&format!("\n\nWeb search: {search} (/search to change)"));
         self.send(Ev::Panel { title: "Extensions".into(), text: s });
+    }
+
+    /// `/usage`: limits used on the subscriptions you're signed in to.
+    fn plan_usage(&mut self) {
+        let mut ps: Vec<config::Provider> = self.cfg.providers.iter().filter(|p| crate::usage::supported(&p.name) && p.api_key().is_some()).cloned().collect();
+        ps.sort_by_key(|p| p.name != self.provider.name);
+        if ps.is_empty() {
+            let msg = if self.provider.subscription {
+                format!("nib can't read {}'s plan usage yet. /cost shows this session's tokens.", self.provider.name)
+            } else {
+                format!("/usage shows how much of a subscription's limits you've used. You pay per token with {}: /cost shows what this session cost.", self.provider.name)
+            };
+            self.note(Level::Dim, msg);
+            return;
+        }
+        self.send(Ev::Busy(Some("checking usage".into())));
+        let now = crate::usage::now();
+        let mut s = String::new();
+        for p in &ps {
+            let plan = config::SUBSCRIPTIONS.iter().find(|x| x.0 == p.name).map(|x| x.1).unwrap_or(&p.name);
+            let using = if p.name == self.provider.name { "  \x1b[2m(in use)\x1b[0m" } else { "" };
+            s.push_str(&format!("{plan}{using}\n"));
+            match crate::usage::fetch(p) {
+                Ok(w) => s.push_str(&crate::usage::render(&w, now)),
+                Err(e) => s.push_str(&format!("  couldn't check: {e}\n")),
+            }
+            s.push('\n');
+        }
+        if self.session.list_cost > 0.0 {
+            s.push_str(&format!("This session would have cost ${:.4} at pay-as-you-go prices (/cost).", self.session.list_cost));
+        }
+        self.send(Ev::Busy(None));
+        self.send(Ev::Panel { title: "Usage".into(), text: s });
+    }
+
+    /// `/mcp [enable|disable|restart <name> | trust]`
+    fn mcp(&mut self, arg: &str) {
+        let m = crate::mcp::get();
+        let (verb, name) = arg.split_once(' ').map(|(a, b)| (a, b.trim())).unwrap_or((arg, ""));
+        let known = |n: &str| m.server(n).is_some();
+        match verb {
+            "" => self.mcp_panel(),
+            "enable" | "disable" | "on" | "off" => {
+                if !known(name) {
+                    self.note(Level::Error, format!("usage: /mcp {verb} <server> (one of: {})", m.servers().iter().map(|s| s.spec.name.clone()).collect::<Vec<_>>().join(", ")));
+                    return;
+                }
+                let off = matches!(verb, "disable" | "off");
+                let r = config::edit_config(|c| {
+                    let mut list: Vec<Value> = c.get("mcp_disabled").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                    list.retain(|v| v.as_str() != Some(name));
+                    if off {
+                        list.push(json!(name));
+                    }
+                    if list.is_empty() {
+                        c.remove("mcp_disabled");
+                    } else {
+                        c.insert("mcp_disabled".into(), Value::Array(list));
+                    }
+                });
+                if let Err(e) = r {
+                    self.note(Level::Error, e);
+                    return;
+                }
+                m.sync(&self.cwd);
+                if off {
+                    self.note(Level::Info, format!("MCP server {name} is off; its tools are gone. /mcp enable {name} to bring it back."));
+                } else {
+                    self.mcp_wait(name);
+                }
+                self.host_ver = ext_version();
+                self.refresh_tools();
+            }
+            "restart" => {
+                let names: Vec<String> = if name.is_empty() {
+                    m.servers().iter().filter(|s| !s.spec.disabled && !s.spec.untrusted).map(|s| s.spec.name.clone()).collect()
+                } else if known(name) {
+                    vec![name.to_string()]
+                } else {
+                    self.note(Level::Error, format!("no MCP server called {name}"));
+                    return;
+                };
+                for n in &names {
+                    m.restart(n);
+                }
+                for n in &names {
+                    self.mcp_wait(n);
+                }
+                self.host_ver = ext_version();
+                self.refresh_tools();
+            }
+            "trust" => {
+                let Some(f) = crate::mcp::project_file(&self.cwd) else {
+                    self.note(Level::Dim, "No .mcp.json in this project.");
+                    return;
+                };
+                if let Err(e) = ext::set_trusted(&f, true) {
+                    self.note(Level::Error, e);
+                    return;
+                }
+                self.note(Level::Info, format!("✓ Trusted {}.", f.display()));
+                m.sync(&self.cwd);
+                let names: Vec<String> = m.servers().iter().filter(|s| s.spec.source == f.display().to_string()).map(|s| s.spec.name.clone()).collect();
+                for n in &names {
+                    self.mcp_wait(n);
+                }
+                self.host_ver = ext_version();
+                self.refresh_tools();
+            }
+            _ => self.note(Level::Error, "usage: /mcp · /mcp enable|disable|restart <server> · /mcp trust"),
+        }
+    }
+
+    /// Wait for a server to finish starting, and say how it went.
+    fn mcp_wait(&mut self, name: &str) {
+        use crate::mcp::Status;
+        let m = crate::mcp::get();
+        crate::INTERRUPT.store(false, Ordering::Relaxed);
+        self.send(Ev::Busy(Some(format!("starting {name}"))));
+        let t0 = std::time::Instant::now();
+        while m.server(name).is_some_and(|s| s.status() == Status::Starting) && t0.elapsed().as_secs() < 120 && !crate::INTERRUPT.load(Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        self.send(Ev::Busy(None));
+        match m.server(name).map(|s| (s.status(), s.tools().len())) {
+            Some((Status::Ready, n)) => self.note(Level::Info, format!("✓ MCP server {name}: {n} tool{}", if n == 1 { "" } else { "s" })),
+            Some((Status::Starting, _)) => self.note(Level::Dim, format!("MCP server {name} is still starting; its tools appear when it's ready.")),
+            Some((Status::Failed(e), _)) => self.note(Level::Error, format!("MCP server {name} didn't start: {e}")),
+            _ => {}
+        }
+    }
+
+    fn mcp_panel(&mut self) {
+        use crate::mcp::{Status, Transport};
+        let m = crate::mcp::get();
+        let servers = m.servers();
+        let mut s = String::new();
+        if servers.is_empty() {
+            s.push_str("No MCP servers yet. Add them to ~/.config/nib/config.json (same format as Claude Code and Cursor):\n\n");
+            s.push_str("  \"mcpServers\": {\n");
+            s.push_str("    \"fs\": { \"command\": \"npx\", \"args\": [\"-y\", \"@modelcontextprotocol/server-filesystem\", \".\"] },\n");
+            s.push_str("    \"github\": { \"type\": \"http\", \"url\": \"https://api.githubcopilot.com/mcp/\",\n");
+            s.push_str("                \"headers\": { \"Authorization\": \"Bearer ${GITHUB_TOKEN}\" } }\n  }\n\n");
+            s.push_str("A project can list its own in .mcp.json (they load after /mcp trust). Then /reload, or ask me to set one up.");
+        }
+        let total: usize = m.definitions().iter().map(|d| d.to_string().len() / 4).sum();
+        for sv in &servers {
+            let name = &sv.spec.name;
+            let how = match &sv.spec.transport {
+                Transport::Stdio { command, args, .. } => term::clip(&format!("{command} {}", args.join(" ")), 60),
+                Transport::Http { url, .. } => term::clip(url, 60),
+            };
+            let tools = sv.tools();
+            match sv.status() {
+                Status::Ready => {
+                    let tokens: usize = tools.iter().map(|t| (t.description.len() + t.schema.to_string().len() + t.name.len()) / 4).sum();
+                    s.push_str(&format!(
+                        "\x1b[32m●\x1b[0m {name}  {} tool{} · ~{} tokens a request  \x1b[2m{how}\x1b[0m\n",
+                        tools.len(),
+                        if tools.len() == 1 { "" } else { "s" },
+                        fmt_tokens(tokens as u64)
+                    ));
+                    let list: Vec<String> = tools.iter().map(|t| format!("{}{}", t.remote, if t.readonly { "" } else { "*" })).collect();
+                    if !list.is_empty() {
+                        s.push_str(&format!("    \x1b[2m{}\x1b[0m\n", list.join(", ")));
+                    }
+                }
+                Status::Starting => s.push_str(&format!("\x1b[33m◌\x1b[0m {name}  starting…  \x1b[2m{how}\x1b[0m\n")),
+                Status::Disabled => s.push_str(&format!("\x1b[2m○ {name}  off (/mcp enable {name})  {how}\x1b[0m\n")),
+                Status::Untrusted => s.push_str(&format!("\x1b[33m!\x1b[0m {name}  in this project's .mcp.json, not trusted yet (/mcp trust)  \x1b[2m{how}\x1b[0m\n")),
+                Status::Failed(e) => {
+                    s.push_str(&format!("\x1b[31m✗\x1b[0m {name}  didn't start  \x1b[2m{how}\x1b[0m\n"));
+                    for l in e.lines().take(8) {
+                        s.push_str(&format!("    \x1b[31m{}\x1b[0m\n", term::clip(l, 200)));
+                    }
+                }
+            }
+        }
+        for p in m.problems.lock().unwrap().iter() {
+            s.push_str(&format!("\x1b[33m⚠\x1b[0m {p}\n"));
+        }
+        if !servers.is_empty() {
+            s.push_str(&format!(
+                "\nTools marked * ask before they run (except in yolo mode). All MCP tools add ~{} tokens to each request.\n/mcp enable|disable|restart <server> · /mcp trust · /reload after editing config.json",
+                fmt_tokens(total as u64)
+            ));
+        }
+        self.send(Ev::Panel { title: "MCP servers".into(), text: s });
     }
 
     /// `/search [provider [url] | auto | off | on]`

@@ -127,7 +127,8 @@ pub fn describe(name: &str, input: &Value, cwd: &Path) -> String {
         "read_file" | "write_file" | "edit_file" => display_path(cwd, &resolve(cwd, s(input, "path"))),
         _ => input.to_string(),
     };
-    format!("{name}({})", term::clip(&arg, term::term_width().saturating_sub(name.len() + 6)))
+    let name = crate::mcp::label(name).unwrap_or_else(|| name.to_string());
+    format!("{name}({})", term::clip(&arg, term::term_width().saturating_sub(name.chars().count() + 6)))
 }
 
 /// Read-only shell commands that never need approval.

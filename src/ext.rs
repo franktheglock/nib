@@ -473,9 +473,11 @@ Directories: user-wide {u}/{{tools,commands,hooks,skills}}/ (prefer this), or fo
 - Hook: runnable hooks/before_tool*, hooks/after_tool*, hooks/turn_end* receive the event as JSON on stdin ({{\"event\", \"tool\", \"input\", \"output\", \"is_error\", \"cwd\"}}). before_tool exiting 2 blocks the call (stdout is the reason); after_tool's stdout is appended to the tool result; turn_end exiting 2 sends its stdout back to you to keep working (e.g. run the tests).
 - Skill: skills/<name>/SKILL.md with front matter `name:` and `description:`; read it with read_file when it's relevant.
 - Extension (for UI and anything stateful): a long-running program extensions/<name>.py or .mjs (or a folder with main.py/main.mjs) using nib's SDK (`import nib` in Python, `import nib from \"nib\"` in JS). It can register commands, tools and keyboard shortcuts, react to events (block or rewrite tool calls, transform input), and drive the UI: dialogs (select, confirm, input, editor), status-bar text, widgets above or below the input, a custom footer or header, the working message, and custom full-screen or overlay components. Read the SDK's own docs before writing one: {sdk}/nib.py and {sdk}/nib.mjs. Extensions restart automatically when their files change.
+- MCP server (to use an existing one): add it under \"mcpServers\" in {cfg} (same format as Claude Code: {{\"name\": {{\"command\": \"npx\", \"args\": [...], \"env\": {{...}}}}}} for a local server, {{\"name\": {{\"type\": \"http\", \"url\": \"...\", \"headers\": {{\"Authorization\": \"Bearer ${{TOKEN}}\"}}}}}} for a remote one; ${{VAR}} reads the environment). Edit the JSON carefully, keeping the rest, then ask the user to run /reload; /mcp shows status. Its tools appear as mcp__<server>__<tool>.
 {theme}",
             u = short(&user),
             sdk = short(&crate::host::sdk_dir()),
+            cfg = short(&config::config_dir().join("config.json")),
             theme = crate::theme::prompt(),
         );
         if !self.skills.is_empty() {

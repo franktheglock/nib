@@ -138,7 +138,7 @@ pub fn data_dir() -> PathBuf {
         .join("nib")
 }
 
-fn read_json(name: &str) -> Result<Value, String> {
+pub fn read_json(name: &str) -> Result<Value, String> {
     let path = config_dir().join(name);
     match std::fs::read_to_string(&path) {
         Ok(s) if s.trim().is_empty() => Ok(json!({})),

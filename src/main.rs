@@ -12,6 +12,8 @@ mod theme;
 mod tools;
 mod tui;
 mod update;
+mod usage;
+mod mcp;
 mod web;
 
 use agent::{Agent, Mode};
@@ -222,17 +224,21 @@ fn main() {
             std::process::exit(2);
         };
         host.start_all(&ext::extension_dirs(&agent.cwd));
+        agent.start_mcp();
+        mcp::get().wait_ready(Duration::from_secs(60));
         agent.refresh_tools();
         host.emit("session_start", serde_json::json!({"reason": "startup"}));
         agent.refresh_ctx();
         agent.handle(&p);
         host.stop_all();
+        mcp::get().stop_all();
         return;
     }
 
     // Interactive: the agent runs on its own thread and talks to the TUI over channels.
     let (ev_tx, ev_rx) = mpsc::channel();
     host.set_ui(Some(ev_tx.clone()));
+    mcp::get().set_ui(Some(ev_tx.clone()));
     if agent.cfg.update_check {
         // once a day, quietly: is there a newer nib?
         let tx = ev_tx.clone();
@@ -256,6 +262,7 @@ fn main() {
         agent.ext.stamp = ext::stamp(&agent.cwd);
         host.emit("session_start", serde_json::json!({"reason": "startup"}));
         agent.welcome();
+        agent.start_mcp();
         if let Some(id) = resume_id {
             agent.handle(&format!("/resume {id}"));
         } else if pick_resume {
@@ -277,6 +284,8 @@ fn main() {
     host.set_ui(None);
     host.set_inbox(None);
     host.stop_all();
+    mcp::get().set_ui(None);
+    mcp::get().stop_all();
     let t0 = Instant::now();
     while !worker.is_finished() && t0.elapsed() < Duration::from_secs(3) {
         std::thread::sleep(Duration::from_millis(20));

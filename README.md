@@ -80,11 +80,13 @@ current tool call finishes), not after the whole turn. Commands typed meanwhile 
 | `/effort`, `/mode` | pickers, or `/effort high`, `/mode yolo` |
 | `/power [watts] [$/kWh]` | local models: count electricity (`/power 350 0.15`, `/power off`) |
 | `/cost` | session cost, last request's tokens, and where the price came from |
+| `/usage` | how much of your subscription's limits you've used (5-hour, weekly, monthly for OpenCode Go) |
 | `/compact [focus]` | summarize the conversation to free context |
 | `/autocompact [N\|off]` | auto-compact when the context is N% full (default 80); also runs mid-task during long tool loops |
 | `/search [provider]` | web search provider (picker), `/search key <provider>` to set its key, `/search searxng http://host:8888`, `/search off` |
 | `/theme [name\|create]` | color theme picker with live preview, or design your own with nib |
 | `/extensions`, `/reload`, `/trust` | list your tools/commands/hooks/skills · reload now · allow this project's `.nib/` |
+| `/mcp` | MCP servers: status, tools and their cost in tokens · `/mcp enable\|disable\|restart <server>` · `/mcp trust` |
 | `/clear` (or `/new`), `/resume`, `/thinking`, `/init`, `/help`, `/exit` | |
 
 **Web search.** Claude models use Anthropic's built-in server-side search and fetch. Every other model
@@ -129,6 +131,26 @@ nib's SDK (`import nib`). It runs alongside nib and can add commands, tools and 
 tool calls and input, and draw UI: dialogs, status-bar text, widgets above or below the input, a
 header or footer, and its own components inline or as overlays. Its API mirrors pi's extension API.
 See [docs/extensions.md](docs/extensions.md).
+
+**MCP servers.** nib uses tools from [Model Context Protocol](https://modelcontextprotocol.io) servers.
+List them under `mcpServers` in `~/.config/nib/config.json`, in the same format as Claude Code and Cursor:
+
+```json
+"mcpServers": {
+  "fs":     { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "."] },
+  "github": { "type": "http", "url": "https://api.githubcopilot.com/mcp/",
+              "headers": { "Authorization": "Bearer ${GITHUB_TOKEN}" } }
+}
+```
+
+Local servers (`command`, `args`, `env`) run alongside nib; remote ones (`url`, `headers`) use
+streamable HTTP. `${VAR}` and `${VAR:-default}` read the environment. A project's `.mcp.json`
+loads after `/mcp trust`. The model sees each tool as `mcp__<server>__<tool>`. Tools the server
+marks read-only run without asking, and the others ask like shell commands. To allow a whole server,
+add `"mcp__github"` to `allow`. Every tool's description is sent with each request, so
+`/mcp` shows what each server costs in tokens. `/mcp disable <server>` turns one off without
+removing it. nib uses MCP tools only (no resources or prompts), and for remote servers it uses keys in headers
+(no OAuth sign-in yet).
 
 **Shared skills.** Skills installed with [`npx skills`](https://github.com/vercel-labs/skills) (or for other
 agents) load too, from `.agents/skills/` and `.claude/skills/` in the project (cwd up to the git root) and
