@@ -63,6 +63,8 @@ pub trait Sink {
     fn status(&mut self, label: &str);
     fn notice(&mut self, s: &str);
     fn server_tool(&mut self, name: &str, input: &Value);
+    /// A tool call's input so far, while the model is still writing it.
+    fn tool_input(&mut self, _id: &str, _name: &str, _raw: &str) {}
 }
 
 #[derive(Clone, Copy)]
@@ -265,6 +267,16 @@ fn stream<T>(
     }
 }
 
+/// A tool call's id, made safe (and made up when the server sends none).
+fn call_id(id: &str, n: usize) -> String {
+    let id: String = id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
+    if id.is_empty() {
+        format!("call_{}_{n}", std::process::id())
+    } else {
+        id
+    }
+}
+
 fn strict_input(raw: &str) -> Result<Value, ()> {
     if raw.trim().is_empty() {
         return Ok(json!({}));
@@ -421,6 +433,10 @@ fn anthropic(req: &Req, sink: &mut dyn Sink) -> Result<Turn, LlmErr> {
                     "input_json_delta" => {
                         if let Some(p) = s.partial[idx].as_mut() {
                             p.push_str(d["partial_json"].as_str().unwrap_or(""));
+                        }
+                        let b = &s.blocks[idx];
+                        if let (Some(p), true) = (&s.partial[idx], b["type"] == "tool_use") {
+                            sink.tool_input(b["id"].as_str().unwrap_or(""), b["name"].as_str().unwrap_or(""), p);
                         }
                     }
                     "citations_delta" => {
@@ -772,6 +788,8 @@ fn openai(req: &Req, sink: &mut dyn Sink) -> Result<Turn, LlmErr> {
                     Some(o @ Value::Object(_)) => s.calls[i].2 = o.to_string(),
                     _ => {}
                 }
+                let (id, name, args) = &s.calls[i];
+                sink.tool_input(&call_id(id, i), name, args);
             }
         }
         if let Some(f) = ch["finish_reason"].as_str() {
@@ -792,10 +810,7 @@ fn openai(req: &Req, sink: &mut dyn Sink) -> Result<Turn, LlmErr> {
         if name.is_empty() {
             continue;
         }
-        let mut id: String = id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
-        if id.is_empty() {
-            id = format!("call_{}_{n}", std::process::id());
-        }
+        let id = call_id(&id, n);
         let input = match strict_input(&args) {
             Ok(v) => v,
             Err(()) => {

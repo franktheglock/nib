@@ -155,6 +155,95 @@ pub fn is_safe_command(cmd: &str) -> bool {
     })
 }
 
+/// The value of `"key": "…` in tool input that is still streaming in (it may stop mid-string).
+pub fn partial_string(raw: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{key}\"");
+    let mut from = 0;
+    while let Some(i) = raw[from..].find(&pat) {
+        let after = from + i + pat.len();
+        if let Some(r) = raw[after..].trim_start().strip_prefix(':') {
+            return r.trim_start().strip_prefix('"').map(json_prefix);
+        }
+        from = after;
+    }
+    None
+}
+
+/// Decode a JSON string body up to its closing quote or the end of what has arrived.
+fn json_prefix(body: &str) -> String {
+    let mut out = String::new();
+    let mut it = body.chars().peekable();
+    let hex = |it: &mut std::iter::Peekable<std::str::Chars>| -> Option<u32> {
+        let h: String = (0..4).filter_map(|_| it.next()).collect();
+        if h.len() < 4 {
+            return None;
+        }
+        u32::from_str_radix(&h, 16).ok()
+    };
+    while let Some(c) = it.next() {
+        match c {
+            '"' => break,
+            '\\' => match it.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('r') => {}
+                Some('b') | Some('f') => {}
+                Some('u') => {
+                    let Some(u) = hex(&mut it) else { break };
+                    if (0xD800..0xDC00).contains(&u) {
+                        // a surrogate pair: \uD83D\uDE00
+                        if it.next() != Some('\\') || it.next() != Some('u') {
+                            break;
+                        }
+                        let Some(lo) = hex(&mut it) else { break };
+                        if let Some(ch) = char::from_u32(0x10000 + ((u - 0xD800) << 10) + (lo.wrapping_sub(0xDC00) & 0x3FF)) {
+                            out.push(ch);
+                        }
+                    } else if let Some(ch) = char::from_u32(u) {
+                        out.push(ch);
+                    }
+                }
+                Some(other) => out.push(other),
+                None => break,
+            },
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// A write or edit while the model is still writing it: (header, the newest lines).
+pub fn draft(name: &str, raw: &str, cwd: &Path) -> Option<(String, String)> {
+    let key = match name {
+        "write_file" => "content",
+        "edit_file" => "new_string",
+        _ => return None,
+    };
+    let path = partial_string(raw, "path").filter(|p| !p.is_empty())?;
+    let header = format!("{name}({})", display_path(cwd, &resolve(cwd, &path)));
+    let text = partial_string(raw, key).unwrap_or_default();
+    let mut out = String::new();
+    if text.is_empty() {
+        return Some((header, out));
+    }
+    let lines: Vec<&str> = text.split('\n').collect();
+    const SHOW: usize = 12;
+    let start = lines.len().saturating_sub(SHOW);
+    if start > 0 {
+        out.push_str(&format!("{}      … {start} line{} above{}\n", dim(), if start == 1 { "" } else { "s" }, reset()));
+    }
+    let w = term::term_width().saturating_sub(10);
+    for (i, l) in lines[start..].iter().enumerate() {
+        let t: String = l.replace('\t', "    ").chars().take(w).collect();
+        if name == "write_file" {
+            out.push_str(&format!("{}{:>5} + {t}{}\n", green(), start + i + 1, reset()));
+        } else {
+            out.push_str(&format!("{}      + {t}{}\n", green(), reset()));
+        }
+    }
+    Some((header, out))
+}
+
 /// What a change will look like, shown before asking permission and after edits.
 pub fn preview(name: &str, input: &Value, cwd: &Path) -> String {
     let path = resolve(cwd, s(input, "path"));
@@ -165,21 +254,22 @@ pub fn preview(name: &str, input: &Value, cwd: &Path) -> String {
                 .ok()
                 .and_then(|c| c.find(old).map(|i| c[..i].matches('\n').count() + 1))
                 .unwrap_or(1);
-            term::render_diff(old, s(input, "new_string"), first_line, 40)
+            term::render_diff(old, s(input, "new_string"), first_line, 3000)
         }
         "write_file" => {
             let new = s(input, "content");
             match std::fs::read_to_string(&path) {
-                Ok(old) => term::render_diff(&old, new, 1, 40),
+                Ok(old) => term::render_diff(&old, new, 1, 3000),
                 Err(_) => {
+                    // the whole file: the transcript shows its start until it's clicked open
                     let mut out = String::new();
                     let n = new.lines().count();
-                    for (i, l) in new.lines().take(12).enumerate() {
-                        let t: String = l.chars().take(term::term_width().saturating_sub(10)).collect();
+                    for (i, l) in new.lines().take(3000).enumerate() {
+                        let t: String = l.replace('\t', "    ").chars().take(term::term_width().saturating_sub(10)).collect();
                         out.push_str(&format!("{}{:>5} + {}{}\n", green(), i + 1, t, reset()));
                     }
-                    if n > 12 {
-                        out.push_str(&format!("{}      … {} more lines{}\n", dim(), n - 12, reset()));
+                    if n > 3000 {
+                        out.push_str(&format!("{}      … {} more lines{}\n", dim(), n - 3000, reset()));
                     }
                     out
                 }
@@ -580,6 +670,27 @@ fn edit_file(cwd: &Path, input: &Value) -> Outcome {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reads_tool_input_while_it_streams() {
+        use super::{draft, partial_string};
+        // JSON escapes: \n, \", é, a surrogate pair, \\, and a \u cut off mid-way
+        let raw = concat!(
+            r#"{"path": "src/a.rs", "content": "fn main() {\n    println!(\"hi é\");"#,
+            r#"\n  😀 x\\y \u00"#
+        );
+        assert_eq!(partial_string(raw, "path").as_deref(), Some("src/a.rs"));
+        assert_eq!(partial_string(raw, "content").as_deref(), Some("fn main() {\n    println!(\"hi \u{e9}\");\n  \u{1F600} x\\y "));
+        assert_eq!(partial_string(r#"{"path": "src/a"#, "path").as_deref(), Some("src/a"));
+        assert_eq!(partial_string(r#"{"path": "x", "content": "ab\"#, "content").as_deref(), Some("ab"));
+        assert_eq!(partial_string(r#"{"path""#, "path"), None);
+        let cwd = std::path::Path::new("/p");
+        let (h, body) = draft("write_file", raw, cwd).unwrap();
+        assert_eq!(h.replace('\\', "/"), "write_file(src/a.rs)");
+        assert!(body.contains("    1 + fn main() {") && body.contains("    3 + "));
+        assert!(draft("bash", raw, cwd).is_none());
+        assert!(draft("write_file", r#"{"content": "x"#, cwd).is_none());
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_commands_run_in_git_bash() {

@@ -548,6 +548,19 @@ pub fn render_table(lines: &[String]) -> String {
     o
 }
 
+/// Lines of a tool preview shown until it's clicked open.
+pub const PREVIEW_LINES: usize = 12;
+
+/// The first PREVIEW_LINES of a preview, with "… N more lines" (`hint` added to that line).
+pub fn clip_preview(p: &str, hint: &str) -> String {
+    let lines: Vec<&str> = p.trim_end().lines().collect();
+    if lines.len() <= PREVIEW_LINES + 1 {
+        return p.trim_end().to_string();
+    }
+    let more = lines.len() - PREVIEW_LINES;
+    format!("{}\n{}      … {more} more lines{hint}{}", lines[..PREVIEW_LINES].join("\n"), dim(), reset())
+}
+
 /// Minimal line diff (LCS) rendered with line numbers and 2 lines of context.
 pub fn render_diff(old: &str, new: &str, first_line: usize, max_lines: usize) -> String {
     let a: Vec<&str> = old.lines().collect();

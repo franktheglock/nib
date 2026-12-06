@@ -99,9 +99,16 @@ struct Entry {
     /// How an extension draws this tool call and its result, replacing the defaults.
     disp_call: Option<String>,
     disp_result: Option<String>,
+    /// A tool call still streaming in (its call id); replaced by the real entry.
+    draft: Option<String>,
 }
 
 impl Entry {
+    /// A tool call whose preview is cut short until it's clicked open.
+    fn expandable(&self) -> bool {
+        self.kind == Kind::Tool && self.draft.is_none() && self.disp_call.is_none() && self.preview.trim_end().lines().count() > term::PREVIEW_LINES + 1
+    }
+
     fn new(kind: Kind, text: String) -> Entry {
         Entry {
             kind,
@@ -117,6 +124,7 @@ impl Entry {
             height: None,
             disp_call: None,
             disp_result: None,
+            draft: None,
         }
     }
 
@@ -154,7 +162,14 @@ impl Entry {
                         let pv = self.preview.trim_end();
                         if !pv.is_empty() {
                             s.push('\n');
-                            s.push_str(pv);
+                            if self.expanded || self.draft.is_some() {
+                                s.push_str(pv);
+                                if self.expandable() {
+                                    s.push_str(&format!("\n{}      ▴ click to collapse{}", dim(), reset()));
+                                }
+                            } else {
+                                s.push_str(&term::clip_preview(pv, "  (click to expand)"));
+                            }
                         }
                         s
                     }
@@ -768,6 +783,8 @@ struct App {
     view_y: u16,
     /// What the conversation is about, for the terminal tab title.
     topic: Option<String>,
+    /// Where the next Tool entry goes: the slot of its streamed draft.
+    replace_at: Option<usize>,
     ext_title: Option<(String, String)>,
     shown_title: String,
 }
@@ -932,10 +949,32 @@ impl App {
             Ev::Tool { header, preview } => {
                 let mut e = Entry::new(Kind::Tool, header);
                 e.preview = preview;
-                self.push(e);
+                // in place of its live draft, so calls keep their order
+                match self.replace_at.take().filter(|&i| i < self.entries.len() && self.entries[i].draft.is_some()) {
+                    Some(i) => self.entries[i] = e,
+                    None => self.push(e),
+                }
+            }
+            Ev::ToolDraft { id, header, body } => {
+                match self.entries.iter_mut().rev().take(50).find(|e| e.draft.as_deref() == Some(id.as_str())) {
+                    Some(e) => {
+                        e.text = header;
+                        e.preview = body;
+                        e.ver += 1;
+                    }
+                    None => {
+                        let mut e = Entry::new(Kind::Tool, header);
+                        e.preview = body;
+                        e.draft = Some(id);
+                        self.push(e);
+                    }
+                }
+            }
+            Ev::DraftDone(id) => {
+                self.replace_at = self.entries.iter().rposition(|e| e.draft.as_deref() == Some(id.as_str()));
             }
             Ev::ToolDone { summary, error } => {
-                if let Some(e) = self.entries.iter_mut().rev().find(|e| e.kind == Kind::Tool && e.result.is_none()) {
+                if let Some(e) = self.entries.iter_mut().rev().find(|e| e.kind == Kind::Tool && e.result.is_none() && e.draft.is_none()) {
                     e.result = Some((summary, error));
                     e.live = String::new();
                     e.ver += 1;
@@ -943,7 +982,7 @@ impl App {
             }
             Ev::Commands(c) => self.ext_cmds = c,
             Ev::ToolOutput(t) => {
-                if let Some(e) = self.entries.iter_mut().rev().find(|e| e.kind == Kind::Tool && e.result.is_none()) {
+                if let Some(e) = self.entries.iter_mut().rev().find(|e| e.kind == Kind::Tool && e.result.is_none() && e.draft.is_none()) {
                     e.live = t;
                     e.ver += 1;
                 }
@@ -980,13 +1019,16 @@ impl App {
                 self.last_total = 0;
             }
             Ev::TurnEnd(s) => {
+                // drafts of calls that never ran (cut off, or the request failed)
+                self.entries.retain(|e| e.draft.is_none());
+                self.replace_at = None;
                 self.fold_tools();
                 self.push(Entry::new(Kind::Turn, s));
             }
             Ev::Ui(r) => self.on_ui(r),
             Ev::ExtGone(name) => self.ext_gone(&name),
             Ev::ToolDisplay { call, result } => {
-                if let Some(e) = self.entries.iter_mut().rev().find(|e| e.kind == Kind::Tool) {
+                if let Some(e) = self.entries.iter_mut().rev().find(|e| e.kind == Kind::Tool && e.draft.is_none()) {
                     if call.is_some() {
                         e.disp_call = call;
                     }
@@ -1533,6 +1575,14 @@ impl App {
                 if let Some(s) = self.sel {
                     if s.anchor == s.head {
                         self.sel = None;
+                        // a click (not a drag) on a long edit or write shows all of it, or folds it back
+                        if let Some((i, _)) = self.entry_at(s.anchor.0) {
+                            let e = &mut self.entries[i];
+                            if e.expandable() {
+                                e.expanded = !e.expanded;
+                                e.ver += 1;
+                            }
+                        }
                     } else {
                         let text = self.selected_text(s);
                         if !text.is_empty() {
@@ -2380,6 +2430,7 @@ pub fn run(rx: Receiver<Ev>, cmd_tx: Sender<In>, mode: Arc<AtomicU8>, effort: Ar
         ac_wait: None,
         view_y: 0,
         topic: None,
+        replace_at: None,
         ext_title: None,
         shown_title: String::new(),
     };

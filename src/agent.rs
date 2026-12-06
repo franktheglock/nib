@@ -77,6 +77,10 @@ pub enum Ev {
     Busy(Option<String>),
     /// A tool call header plus an optional ANSI preview (e.g. a diff).
     Tool { header: String, preview: String },
+    /// A write or edit the model is still writing, drawn live (keyed by tool-call id).
+    ToolDraft { id: String, header: String, body: String },
+    /// That call is about to run: its live view becomes the next Tool entry.
+    DraftDone(String),
     ToolDone { summary: String, error: bool },
     /// The last few lines of a running command's output (replaces the previous ones).
     ToolOutput(String),
@@ -206,6 +210,9 @@ struct SinkTo<'a> {
     emit: &'a mut Emit,
     show_thinking: bool,
     quiet: bool,
+    cwd: &'a std::path::Path,
+    /// When a streaming write/edit was last redrawn.
+    drawn: Option<Instant>,
 }
 
 impl Sink for SinkTo<'_> {
@@ -230,6 +237,19 @@ impl Sink for SinkTo<'_> {
     }
     fn notice(&mut self, s: &str) {
         (self.emit)(Ev::Note(Level::Dim, s.to_string()));
+    }
+    fn tool_input(&mut self, id: &str, name: &str, raw: &str) {
+        if self.quiet || !matches!(name, "write_file" | "edit_file") {
+            return;
+        }
+        // redraw at most ~15 times a second
+        if self.drawn.is_some_and(|t| t.elapsed().as_millis() < 66) {
+            return;
+        }
+        if let Some((header, body)) = tools::draft(name, raw, self.cwd) {
+            self.drawn = Some(Instant::now());
+            (self.emit)(Ev::ToolDraft { id: id.to_string(), header, body });
+        }
     }
     fn server_tool(&mut self, name: &str, input: &Value) {
         if self.quiet {
@@ -412,7 +432,7 @@ impl Agent {
                 web: self.cfg.web_tools && !self.client_web(),
                 no_tools,
             };
-            let mut sink = SinkTo { emit: &mut emit, show_thinking: self.show_thinking, quiet };
+            let mut sink = SinkTo { emit: &mut emit, show_thinking: self.show_thinking, quiet, cwd: &self.cwd, drawn: None };
             llm::send(&req, &mut sink)
         };
         self.emit = emit;
@@ -915,6 +935,7 @@ impl Agent {
             }
             let header = tools::describe(&name, input, &self.cwd);
             let preview = tools::preview(&name, input, &self.cwd);
+            (self.emit)(Ev::DraftDone(id.clone())); // the live view of it becomes the real entry
             (self.emit)(Ev::Tool { header, preview });
             // extensions see the call first: they can block it, change its input, or draw it
             let h = host::get();
@@ -2766,7 +2787,9 @@ pub fn plain_emitter() -> Emit {
                 }
             }
             Ev::Tool { header, preview } => {
-                eprint!("{}●{} {}{}{}\n{preview}", term::blue(), term::reset(), term::bold(), header, term::reset());
+                let preview = term::clip_preview(&preview, "");
+                let nl = if preview.is_empty() { "" } else { "\n" };
+                eprint!("{}●{} {}{}{}\n{preview}{nl}", term::blue(), term::reset(), term::bold(), header, term::reset());
             }
             Ev::ToolDone { summary, error } => {
                 let color = if error { term::red() } else { term::dim() };

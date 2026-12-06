@@ -64,7 +64,8 @@ works and `?` while it waits for you. Set `"terminal_title": false` in `config.j
 | ctrl+l | redraw the screen |
 | tab | complete `/commands` and `@paths` |
 
-Shell commands show their last few lines of output live while they run. When the model moves on to
+Shell commands show their last few lines of output live while they run. File writes and edits stream in as
+the model writes them. Long previews show 12 lines and "… N more lines"; click one to see all of it, and click again to fold it. When the model moves on to
 its answer, a run of two or more tool calls folds into one `▸ 3 tool calls: bash ×2, edit_file` line.
 Commands run without a terminal, so anything that would prompt (git credentials, ssh, sudo) fails
 straight away instead of hanging.
