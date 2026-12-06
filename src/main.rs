@@ -45,6 +45,7 @@ OPTIONS:
     -r, --resume          Pick a conversation to resume
         --auto-edit       Auto-approve file edits inside the project
     -y, --yolo            Start in yolo mode: never ask for permission (careful!)
+        --auto            Start in auto mode: a model approves safe tool calls, asks you about the rest
     -h, --help            Show this help
     -V, --version         Show the version
 
@@ -89,6 +90,7 @@ fn parse_args() -> Args {
             "-r" | "--resume" => a.resume = true,
             "-y" | "--yolo" | "--dangerously-skip-permissions" => a.mode = Some(Mode::Yolo),
             "--auto-edit" => a.mode = Some(Mode::Edits),
+            "--auto" => a.mode = Some(Mode::Auto),
             s if s.starts_with('-') && s.len() > 1 => {
                 eprintln!("unknown option {s} (try --help)");
                 std::process::exit(2);
@@ -201,6 +203,7 @@ fn main() {
         ctx_cache: vec![],
         price: Default::default(),
         unpriced: 0,
+        judge_price: None,
         cwd: cwd.clone(),
         cfg,
     };

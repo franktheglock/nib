@@ -328,7 +328,8 @@ fn anthropic(req: &Req, sink: &mut dyn Sink) -> Result<Turn, LlmErr> {
     if req.no_tools {
         body["tool_choice"] = json!({"type": "none"});
     }
-    if modern {
+    // effort "none": no thinking (quick side requests like auto mode's safety check)
+    if modern && req.effort != Some("none") {
         body["thinking"] = json!({"type": "adaptive", "display": "summarized"});
         if let Some(e) = req.effort {
             body["output_config"] = json!({ "effort": e });
@@ -657,7 +658,20 @@ fn openai(req: &Req, sink: &mut dyn Sink) -> Result<Turn, LlmErr> {
     if let Some(e) = req.effort {
         let m = req.model;
         if p.name == "openai" && (m.starts_with('o') || m.starts_with("gpt-5")) {
-            body["reasoning_effort"] = json!(if e == "max" || e == "xhigh" { "high" } else { e });
+            body["reasoning_effort"] = json!(match e {
+                "max" | "xhigh" => "high",
+                "none" => "low",
+                e => e,
+            });
+        }
+        if e == "none" {
+            // ask for no thinking where there's a known way to
+            if p.name == "openrouter" {
+                body["reasoning"] = json!({"enabled": false});
+            } else if p.custom || p.api_key().is_none() || p.name == "llamacpp" || p.name == "ollama" {
+                // llama.cpp / vLLM chat templates (Qwen, DeepSeek, GLM…)
+                body["chat_template_kwargs"] = json!({"enable_thinking": false});
+            }
         }
     }
     if let Some(Value::Object(x)) = &p.extra_body {

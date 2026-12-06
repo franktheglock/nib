@@ -43,6 +43,7 @@ git diff | nib -p "review this"
 nib -c                      continue the last conversation here      nib -r   pick one
 nib -m openai:gpt-5         pick a model        --auto-edit / --yolo   permission modes
 nib -y                      start in yolo mode (never asks)
+nib --auto                  start in auto mode (a model approves safe tool calls)
 nib update                  update to the latest release
 ```
 
@@ -55,7 +56,7 @@ works and `?` while it waits for you. Set `"terminal_title": false` in `config.j
 |---|---|
 | enter / shift+enter (alt+enter, ctrl+j, trailing `\`) | send / newline (shift+enter needs a terminal with the kitty keyboard protocol: kitty, WezTerm, Ghostty, foot, iTerm2…) |
 | esc or ctrl+c | interrupt the agent (kills running commands); ctrl+c twice on empty input quits, ctrl+d quits |
-| shift+tab | cycle permission mode ask → auto-edit → yolo (works mid-turn) |
+| shift+tab | cycle permission mode ask → auto-edit → auto → yolo (works mid-turn) |
 | ctrl+t | cycle thinking effort low → medium → high → xhigh → max (next request, even mid-turn) |
 | ↑ / ↓ | history (persists) · pgup/pgdn or mouse wheel scroll |
 | drag | select transcript text; it's copied to your clipboard on release (OSC 52: works over SSH in Windows Terminal, iTerm2, kitty, WezTerm, Ghostty, foot, Alacritty; tmux needs `set -g set-clipboard on`). Shift+drag uses the terminal's own selection instead |
@@ -78,6 +79,7 @@ current tool call finishes), not after the whole turn. Commands typed meanwhile 
 | `/login [provider] [key]` | sign in: pick **Subscription** or **API key** (any provider, including a llama.cpp/Ollama server started with an API key); keys are validated and stored in `~/.config/nib/credentials.json`, mode 600 · `/logout` |
 | `/model [provider:model]` | model picker (shows context size and which llama.cpp models are loaded), or switch directly |
 | `/effort`, `/mode` | pickers, or `/effort high`, `/mode yolo` |
+| `/automodel [provider:model\|same]` | the model auto mode uses to check tool calls (a picker without an argument) |
 | `/power [watts] [$/kWh]` | local models: count electricity (`/power 350 0.15`, `/power off`) |
 | `/cost` | session cost, last request's tokens, and where the price came from |
 | `/usage` | how much of your subscription's limits you've used (5-hour, weekly, monthly for OpenCode Go) |
@@ -179,6 +181,15 @@ transcript keeps ~3 MB of scrollback). Static musl builds use mimalloc, which re
 Edits show a colored diff and ask `[y]es · [a]lways · [n]o · y[o]lo` (or type what to do instead). `o` allows
 this one and switches to yolo mode, so nothing asks again. Start in yolo mode with `nib -y` (`--yolo`).
 "Always" on a shell command allow-lists its prefix (e.g. `cargo build`) for the session.
+
+**Auto mode** (`/mode auto`, `nib --auto`, or shift+tab) sits between auto-edit and yolo. Edits inside the
+project run as in auto-edit. Before nib would ask about anything else, a model checks the call against
+your recent messages, with thinking turned off so the check is quick. Normal work such as builds, tests,
+installing the project's dependencies and commits runs straight away, with a one-line reason. Anything that
+deletes broadly, force-pushes or publishes, touches secrets, uses sudo, pipes downloads into a shell, or
+doesn't follow from what you asked comes back to you with the reason. If the check fails, nib asks you.
+By default the check uses the model you're working with. `/automodel` picks a faster or cheaper one,
+saved as `auto_model` in `config.json`. Checks count toward `/cost`.
 
 **Project instructions.** `AGENTS.md` (or `CLAUDE.md`) from the project root up to the git root, plus
 `~/.config/nib/AGENTS.md`, are added to the system prompt. `/init` writes one for you.

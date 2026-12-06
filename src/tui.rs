@@ -2100,6 +2100,7 @@ impl App {
             Mode::Ask => tc("dim"),
             Mode::Edits => tc("warning"),
             Mode::Yolo => tc("error"),
+            Mode::Auto => tc("info"),
         };
         let mut left = vec![
             Span::styled(format!(" {} ", s.spec), Style::default().fg(tc("accent"))),

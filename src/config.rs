@@ -100,6 +100,8 @@ pub struct Config {
     pub context_window: Option<u64>,
     pub allow: Vec<String>,
     pub mode: Option<String>,
+    /// The model auto mode asks whether a tool call is safe (provider:model); None = the one in use.
+    pub auto_model: Option<String>,
     /// Electricity price, for costing local models by energy use.
     pub usd_per_kwh: Option<f64>,
     /// Auto-compact threshold as a fraction; None = off. Default 0.8.
@@ -300,6 +302,7 @@ impl Config {
                 .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
                 .unwrap_or_default(),
             mode: s("mode"),
+            auto_model: s("auto_model").filter(|m| !m.is_empty() && m != "same"),
             usd_per_kwh: raw.get("usd_per_kwh").and_then(|v| v.as_f64()),
             search: s("search"),
             searxng_url: s("searxng_url"),
