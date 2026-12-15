@@ -6,6 +6,7 @@ mod ext;
 mod host;
 mod llm;
 mod pricing;
+mod serve;
 mod session;
 mod term;
 mod theme;
@@ -46,6 +47,8 @@ OPTIONS:
         --auto-edit       Auto-approve file edits inside the project
     -y, --yolo            Start in yolo mode: never ask for permission (careful!)
         --auto            Start in auto mode: a model approves safe tool calls, asks you about the rest
+        --serve [ADDR]    Serve a web UI on the LAN instead of the terminal UI (default 0.0.0.0:7777;
+                          a bare port like 8080 works too). Prints a link with an access token.
     -h, --help            Show this help
     -V, --version         Show the version
 
@@ -67,11 +70,12 @@ struct Args {
     cont: bool,
     resume: bool,
     mode: Option<Mode>,
+    serve: Option<String>,
 }
 
 fn parse_args() -> Args {
-    let mut a = Args { prompt: None, print: false, model: None, effort: None, cont: false, resume: false, mode: None };
-    let mut it = std::env::args().skip(1);
+    let mut a = Args { prompt: None, print: false, model: None, effort: None, cont: false, resume: false, mode: None, serve: None };
+    let mut it = std::env::args().skip(1).peekable();
     let mut words = vec![];
     while let Some(x) = it.next() {
         match x.as_str() {
@@ -91,6 +95,21 @@ fn parse_args() -> Args {
             "-y" | "--yolo" | "--dangerously-skip-permissions" => a.mode = Some(Mode::Yolo),
             "--auto-edit" => a.mode = Some(Mode::Edits),
             "--auto" => a.mode = Some(Mode::Auto),
+            "--serve" => {
+                let mut addr = "0.0.0.0:7777".to_string();
+                if let Some(n) = it.peek().cloned() {
+                    let port = |p: &str| !p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit());
+                    if port(&n) {
+                        addr = format!("0.0.0.0:{n}");
+                        it.next();
+                    } else if n.rsplit_once(':').is_some_and(|(_, p)| port(p)) {
+                        addr = n;
+                        it.next();
+                    }
+                }
+                a.serve = Some(addr);
+            }
+            s if s.starts_with("--serve=") => a.serve = Some(s["--serve=".len()..].to_string()),
             s if s.starts_with('-') && s.len() > 1 => {
                 eprintln!("unknown option {s} (try --help)");
                 std::process::exit(2);
@@ -128,7 +147,13 @@ fn self_update() -> i32 {
 fn main() {
     update::cleanup();
     let args = parse_args();
-    let _ = ctrlc::set_handler(|| INTERRUPT.store(true, Ordering::Relaxed));
+    let serving = args.serve.is_some();
+    let _ = ctrlc::set_handler(move || {
+        INTERRUPT.store(true, Ordering::Relaxed);
+        if serving {
+            serve::QUIT.store(true, Ordering::Relaxed);
+        }
+    });
     let cfg = match Config::load() {
         Ok(c) => c,
         Err(e) => {
@@ -142,7 +167,7 @@ fn main() {
     // Piped stdin becomes part of the prompt and implies --print.
     let mut prompt = args.prompt.clone();
     let mut print = args.print;
-    if !std::io::stdin().is_terminal() {
+    if !serving && !std::io::stdin().is_terminal() {
         let mut s = String::new();
         let _ = std::io::stdin().read_to_string(&mut s);
         if !s.trim().is_empty() {
@@ -153,7 +178,7 @@ fn main() {
         }
         print = true;
     }
-    if !print && !std::io::stdout().is_terminal() {
+    if !serving && !print && !std::io::stdout().is_terminal() {
         print = true;
     }
 
@@ -280,7 +305,11 @@ fn main() {
         agent.session.save();
         (agent.session.id.clone(), agent.session.messages.len())
     });
-    if let Err(e) = tui::run(ev_rx, cmd_tx, mode, effort, cwd) {
+    if let Some(addr) = &args.serve {
+        if let Err(e) = serve::run(addr, ev_rx, cmd_tx, mode, effort) {
+            term::error(&format!("can't serve on {addr}: {e}"));
+        }
+    } else if let Err(e) = tui::run(ev_rx, cmd_tx, mode, effort, cwd) {
         term::error(&format!("terminal error: {e}"));
     }
     INTERRUPT.store(true, Ordering::Relaxed);
