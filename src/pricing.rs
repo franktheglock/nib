@@ -275,13 +275,19 @@ fn candidates<'a>(models: &'a [Value], p: &Provider, model: &str) -> Vec<&'a Val
     let latest = model.ends_with("-latest");
     let model = model.strip_suffix("-latest").unwrap_or(model);
     let (ns, _) = namespace(p);
-    let mut want = norm(model);
-    // DeepSeek's API names are aliases for its current chat model
-    if p.name == "deepseek" && (want == "deepseek-chat" || want == "deepseek-reasoner") {
-        want = "deepseek-v".into();
-    }
+    let want = norm(model);
     let id = |m: &'a Value| m["id"].as_str().unwrap_or("");
     let name = |m: &'a Value| norm(id(m).rsplit('/').next().unwrap_or(""));
+    // DeepSeek's "deepseek-flash" (and the retired names it now serves) is its newest V*-Flash
+    if p.name == "deepseek" && ["deepseek-flash", "deepseek-chat", "deepseek-reasoner", "deepseek-v4-flash"].contains(&want.as_str()) {
+        let mut v: Vec<&'a Value> = models
+            .iter()
+            .filter(|m| !id(m).contains(':') && id(m).starts_with("deepseek/"))
+            .filter(|m| name(m).starts_with("deepseek-v") && name(m).contains("-flash") && !name(m).contains("vision"))
+            .collect();
+        v.sort_by_key(|m| std::cmp::Reverse(m["created"].as_u64().unwrap_or(0)));
+        return v;
+    }
     // skip OpenRouter-only variants (":free", ":batch", …) unless asked for one
     let plain = |m: &&'a Value| model.contains(':') || !id(m).contains(':');
     let in_ns = |m: &&'a Value| ns.is_none_or(|n| id(m).starts_with(&format!("{n}/")));
@@ -489,7 +495,7 @@ mod tests {
     #[test]
     fn resolves_ids() {
         let models: Vec<Value> = ["google/gemini-3-flash-preview:batch", "openai/gpt-5.5", "openai/gpt-oss-120b", "x-ai/grok-4.7", "deepseek/deepseek-v4.1-flash-0910",
-            "deepseek/deepseek-v4.1-flash-1017", "google/gemini-3-flash", "mistralai/devstral-2512"]
+            "deepseek/deepseek-v4.1-flash-1017", "google/gemini-3-flash", "mistralai/devstral-2512", "deepseek/deepseek-v4-pro"]
             .iter()
             .enumerate()
             .map(|(i, id)| json!({"id": id, "created": i}))
@@ -506,7 +512,9 @@ mod tests {
         assert_eq!(id("deepseek", "deepseek-v4.1-flash").as_deref(), Some("deepseek/deepseek-v4.1-flash-1017"));
         assert_eq!(id("gemini", "models/gemini-3-flash").as_deref(), Some("google/gemini-3-flash"));
         assert_eq!(id("gemini", "gemini-3-flash-preview").as_deref(), None);
+        assert_eq!(id("deepseek", "deepseek-flash").as_deref(), Some("deepseek/deepseek-v4.1-flash-1017"));
         assert_eq!(id("deepseek", "deepseek-chat").as_deref(), Some("deepseek/deepseek-v4.1-flash-1017"));
+        assert_eq!(id("deepseek", "deepseek-v4-pro").as_deref(), Some("deepseek/deepseek-v4-pro"));
         assert_eq!(id("mistral", "devstral-latest").as_deref(), Some("mistralai/devstral-2512"));
         assert_eq!(id("mistral", "devstral-2512").as_deref(), Some("mistralai/devstral-2512"));
         assert_eq!(id("openai", "grok-4.7"), None);

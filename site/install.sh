@@ -1,5 +1,5 @@
 #!/bin/sh
-# Install nib: curl -fsSL https://nib.click/install.sh | sh
+# Install nib: curl -fsSL https://nibai.dev/install.sh | sh
 # Puts the binary in ~/.local/bin (override with NIB_INSTALL_DIR). Pin a version with NIB_VERSION=v0.1.0.
 set -eu
 
@@ -22,7 +22,7 @@ case "$os" in
       x86_64) target=x86_64-apple-darwin ;;
       *) echo "nib: no macOS build for $arch" >&2; exit 1 ;;
     esac ;;
-  *) echo "nib: no build for $os. On Windows, run in PowerShell: irm https://nib.click/install.ps1 | iex" >&2; exit 1 ;;
+  *) echo "nib: no build for $os. On Windows, run in PowerShell: irm https://nibai.dev/install.ps1 | iex" >&2; exit 1 ;;
 esac
 
 # A 64-bit kernel can run a 32-bit userland (common on Raspberry Pi OS): match the userland.

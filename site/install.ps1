@@ -1,4 +1,4 @@
-# Install nib: irm https://nib.click/install.ps1 | iex
+# Install nib: irm https://nibai.dev/install.ps1 | iex
 # Puts nib.exe in %LOCALAPPDATA%\nib\bin and adds that folder to your user PATH.
 # Override the folder with $env:NIB_INSTALL_DIR; pin a version with $env:NIB_VERSION = "v0.1.0".
 $ErrorActionPreference = "Stop"

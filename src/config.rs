@@ -64,7 +64,7 @@ const BUILTIN: &[(&str, Kind, &str, &str, &str)] = &[
     ("openrouter", Kind::OpenAi, "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", ""),
     ("gemini", Kind::OpenAi, "https://generativelanguage.googleapis.com/v1beta/openai", "GEMINI_API_KEY", ""),
     ("groq", Kind::OpenAi, "https://api.groq.com/openai/v1", "GROQ_API_KEY", ""),
-    ("deepseek", Kind::OpenAi, "https://api.deepseek.com/v1", "DEEPSEEK_API_KEY", "deepseek-chat"),
+    ("deepseek", Kind::OpenAi, "https://api.deepseek.com/v1", "DEEPSEEK_API_KEY", "deepseek-flash"),
     ("xai", Kind::OpenAi, "https://api.x.ai/v1", "XAI_API_KEY", ""),
     ("mistral", Kind::OpenAi, "https://api.mistral.ai/v1", "MISTRAL_API_KEY", ""),
     ("ollama", Kind::OpenAi, "http://localhost:11434/v1", "", ""),

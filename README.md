@@ -1,21 +1,21 @@
 # nib
 
 A tiny multi-provider coding agent for the terminal, built for a Raspberry Pi 3B.
-One static ~2.4 MB binary with no runtime dependencies; uses only a few MB of RAM.
+One static ~3 MB binary with no runtime dependencies; uses only a few MB of RAM.
 Works with Claude, GPT, Gemini, OpenRouter, xAI, Mistral, DeepSeek, Groq, llama.cpp and Ollama.
 
-**[nib.click](https://nib.click)**
+**[nibai.dev](https://nibai.dev)**
 
 ## Install
 
 ```sh
 # Linux, macOS, Raspberry Pi
-curl -fsSL https://nib.click/install.sh | sh
+curl -fsSL https://nibai.dev/install.sh | sh
 ```
 
 ```powershell
 # Windows (PowerShell). nib runs commands with Git Bash: install Git for Windows first.
-irm https://nib.click/install.ps1 | iex
+irm https://nibai.dev/install.ps1 | iex
 ```
 
 Or download a build from [Releases](https://github.com/franktheglock/nib/releases), or build from source
@@ -41,7 +41,7 @@ nib "fix the failing test"  start with a prompt
 nib -p "explain main.rs"    one-shot, prints the answer (pipe-friendly; tool chatter goes to stderr)
 git diff | nib -p "review this"
 nib -c                      continue the last conversation here      nib -r   pick one
-nib -m openai:gpt-5         pick a model        --auto-edit / --yolo   permission modes
+nib -m openai:gpt-6.3-astra pick a model        --auto-edit / --yolo   permission modes
 nib -y                      start in yolo mode (never asks)
 nib --auto                  start in auto mode (a model approves safe tool calls)
 nib update                  update to the latest release
@@ -197,9 +197,10 @@ saved as `auto_model` in `config.json`. Checks count toward `/cost`.
 
 ## Providers
 
-`provider:model`, e.g. `anthropic:claude-opus-5-5` (default), `openai:gpt-5`, `openrouter:qwen/qwen3-coder`,
-`gemini:gemini-2.5-pro`, `groq:...`, `deepseek:deepseek-chat`, `xai:...`, `mistral:...`,
-`ollama:qwen3:8b`, `llamacpp:...`, `opencode-go:...`. Keys come from `/login` or `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
+`provider:model`, e.g. `anthropic:claude-opus-5-5` (default), `openai:gpt-6.3-astra`,
+`openrouter:moonshotai/kimi-k3.1-pro`, `gemini:gemini-4-carbon`, `xai:grok-4.7`, `deepseek:deepseek-flash`,
+`groq:...`, `mistral:...`, `ollama:qwen4:35b-a3b`, `llamacpp:...`, `opencode-go:deepseek-v4.1-flash`.
+`/model` lists what each provider currently offers. Keys come from `/login` or `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
 `OPENROUTER_API_KEY`, `GEMINI_API_KEY`, `GROQ_API_KEY`, `DEEPSEEK_API_KEY`, `XAI_API_KEY`, `MISTRAL_API_KEY`,
 `OPENCODE_API_KEY`. Ollama and llama.cpp work without a key, or with one if your server requires it.
 
@@ -226,7 +227,7 @@ tells you). Everything else goes through the provider's OpenAI-compatible Chat C
   "show_thinking": true,
   "allow": ["cargo build", "cargo test", "make"],
   "providers": {
-    "desktop": { "kind": "openai", "base_url": "http://192.168.1.10:11434/v1", "model": "qwen3-coder:30b" },
+    "desktop": { "kind": "openai", "base_url": "http://192.168.1.10:11434/v1", "model": "qwen4:35b-a3b" },
     "openrouter": { "headers": { "X-Title": "nib" } }
   }
 }
@@ -253,7 +254,8 @@ cargo zigbuild --release --target aarch64-unknown-linux-musl       # 64-bit Rasp
 cargo zigbuild --release --target armv7-unknown-linux-musleabihf   # 32-bit Raspberry Pi OS
 ```
 
-On Windows, `build.cmd` does both. The website lives in `site/` and is deployed to Cloudflare Pages.
+On Windows, `build.cmd` does both. The website ([nibai.dev](https://nibai.dev)) lives in `site/` and is served by Cloudflare
+(`npx wrangler deploy`, configured in `wrangler.jsonc`).
 
 ## License
 

@@ -7,7 +7,7 @@
 <meta name="description" content="nib is a 2.4 MB coding agent for the terminal. It works with Claude, GPT, Gemini, OpenRouter, llama.cpp and Ollama, and runs on Linux, macOS, Windows and the Raspberry Pi.">
 <meta property="og:title" content="nib: a coding agent small enough to live on a Raspberry Pi">
 <meta property="og:description" content="One 2.4 MB binary for your terminal. Claude, GPT, Gemini, or the llama.cpp box under your desk.">
-<meta property="og:url" content="https://nib.click/">
+<meta property="og:url" content="https://nibai.dev/">
 <meta name="theme-color" content="#0b3327">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -192,7 +192,7 @@ footer .wrap { display: flex; justify-content: space-between; gap: 1rem; flex-wr
         <button role="tab" id="t-ps" aria-selected="false" aria-controls="w" tabindex="-1">Windows</button>
       </div>
       <div class="well" id="w" role="tabpanel" aria-labelledby="t-sh" data-shell="sh">
-        <code id="cmd">curl -fsSL https://nib.click/install.sh | sh</code>
+        <code id="cmd">curl -fsSL https://nibai.dev/install.sh | sh</code>
         <button class="copy" id="copy" type="button">Copy</button>
       </div>
       <p class="after" id="after">Then run <code>nib</code> in any project folder.</p>
@@ -335,8 +335,8 @@ Fixed. <span class="cy">total</span> in cart.py:3 ignored the <span class="cy">q
 
 <script>
 const cmds = {
-  sh: { cmd: "curl -fsSL https://nib.click/install.sh | sh", after: "Then run <code>nib</code> in any project folder." },
-  ps: { cmd: "irm https://nib.click/install.ps1 | iex", after: "Paste it into PowerShell, then open a new terminal and run <code>nib</code>." },
+  sh: { cmd: "curl -fsSL https://nibai.dev/install.sh | sh", after: "Then run <code>nib</code> in any project folder." },
+  ps: { cmd: "irm https://nibai.dev/install.ps1 | iex", after: "Paste it into PowerShell, then open a new terminal and run <code>nib</code>." },
 };
 const tabs = [...document.querySelectorAll('[role="tab"]')];
 const well = document.getElementById("w");

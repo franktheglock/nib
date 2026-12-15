@@ -5,7 +5,7 @@ edition = "2021"
 description = "A tiny multi-provider coding agent for the terminal (built for the Raspberry Pi)"
 license = "MIT"
 repository = "https://github.com/franktheglock/nib"
-homepage = "https://nib.click"
+homepage = "https://nibai.dev"
 
 [[bin]]
 name = "nib"
