@@ -7,3 +7,7 @@ node_modules/
 .env*
 !.env.example
 .pi-remote/
+
+# the website is deployed separately
+/site/
+wrangler.jsonc

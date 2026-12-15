@@ -254,8 +254,7 @@ cargo zigbuild --release --target aarch64-unknown-linux-musl       # 64-bit Rasp
 cargo zigbuild --release --target armv7-unknown-linux-musleabihf   # 32-bit Raspberry Pi OS
 ```
 
-On Windows, `build.cmd` does both. The website ([nibai.dev](https://nibai.dev)) lives in `site/` and is served by Cloudflare
-(`npx wrangler deploy`, configured in `wrangler.jsonc`).
+On Windows, `build.cmd` does both.
 
 ## License
 
