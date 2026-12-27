@@ -62,7 +62,13 @@ works and `?` while it waits for you. Set `"terminal_title": false` in `config.j
 | drag | select transcript text; it's copied to your clipboard on release (OSC 52: works over SSH in Windows Terminal, iTerm2, kitty, WezTerm, Ghostty, foot, Alacritty; tmux needs `set -g set-clipboard on`). Shift+drag uses the terminal's own selection instead |
 | ctrl+o | expand / collapse folded tool calls (or click the `▸ N tool calls` line) |
 | ctrl+l | redraw the screen |
-| tab | complete `/commands` and `@paths` |
+| tab | complete `/commands` and `@paths`; on an empty input, take the suggested message (→ works too) |
+
+**Suggestions.** When a turn ends, nib predicts what you'll type next ("run the tests", "commit this") and shows
+it dimmed in the empty input. Tab or → puts it there to edit or send; typing anything else ignores it. When the next
+step isn't obvious, nothing is shown. It's one small extra request to the model you're using, made while nib is idle and
+dropped the moment you send something. It reuses the conversation's prompt cache, and nib skips it in long
+conversations on paid providers that don't cache. It counts toward `/cost`; `/suggest off` turns it off.
 
 Shell commands show their last few lines of output live while they run. File writes and edits stream in as
 the model writes them. Long previews show 12 lines and "… N more lines"; click one to see all of it, and click again to fold it. When the model moves on to
@@ -81,6 +87,7 @@ current tool call finishes), not after the whole turn. Commands typed meanwhile 
 | `/model [provider:model]` | model picker (shows context size and which llama.cpp models are loaded), or switch directly |
 | `/effort`, `/mode` | pickers, or `/effort high`, `/mode yolo` |
 | `/automodel [provider:model\|same]` | the model auto mode uses to check tool calls (a picker without an argument) |
+| `/suggest [on\|off]` | suggest your next message after each turn (on by default; saved as `suggestions` in `config.json`) |
 | `/power [watts] [$/kWh]` | local models: count electricity (`/power 350 0.15`, `/power off`) |
 | `/cost` | session cost, last request's tokens, and where the price came from |
 | `/usage` | how much of your subscription's limits you've used (5-hour, weekly, monthly for OpenCode Go) |

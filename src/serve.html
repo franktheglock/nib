@@ -118,6 +118,7 @@ textarea:focus, input:focus { outline: 2px solid var(--accent); outline-offset: 
   <div id="busy"><span class="spin"></span><span id="busyl"></span></div>
   <div class="row">
     <textarea id="in" rows="1" placeholder="Message nib, or /command" autofocus></textarea>
+    <button class="btn" id="use" title="use the suggested message (Tab)" hidden>Use ⇥</button>
     <button class="btn danger" id="stop" hidden>Stop</button>
     <button class="btn primary" id="send">Send</button>
   </div>
@@ -225,6 +226,7 @@ let tools = [];           // tool entries, newest last
 let replaceAt = null;     // the draft a "tool" event replaces
 let pending = new Set();  // blocks to re-render on the next frame
 let stick = true;
+let suggested = "";       // what the user might type next
 
 log.addEventListener("scroll", () => { stick = log.scrollHeight - log.scrollTop - log.clientHeight < 60; });
 const bottom = () => { if (stick) log.scrollTop = log.scrollHeight; };
@@ -269,7 +271,8 @@ const runningTool = () => { for (let i = tools.length - 1; i >= 0; i--) if (!too
 function onEvent(e) {
   switch (e.t) {
     case "reset": log.innerHTML = ""; open = null; tools = []; replaceAt = null; pending.clear(); stick = true; break;
-    case "clear": log.innerHTML = ""; open = null; tools = []; replaceAt = null; break;
+    case "suggest": suggested = e.s || ""; showSuggestion(); return;
+    case "clear": suggested = ""; showSuggestion(); log.innerHTML = ""; open = null; tools = []; replaceAt = null; break;
     case "text": case "thinking": stream(e.t, e.s); return;
     case "blockend": closeOpen(); break;
     case "user": closeOpen(); add("user", esc(e.s)); stick = true; break;
@@ -379,14 +382,19 @@ function submit() {
   hpos = -1; inp.value = ""; grow(); stick = true;
   send({ t: "line", s });
 }
-function grow() { inp.style.height = "auto"; inp.style.height = Math.min(inp.scrollHeight + 2, innerHeight * 0.4) + "px"; }
+function grow() { inp.style.height = "auto"; inp.style.height = Math.min(inp.scrollHeight + 2, innerHeight * 0.4) + "px"; showSuggestion(); }
+const PLACEHOLDER = inp.placeholder;
+function showSuggestion() { inp.placeholder = suggested || PLACEHOLDER; $("use").hidden = !suggested || inp.value !== ""; }
+function useSuggestion() { inp.value = suggested; grow(); inp.focus(); }
+$("use").onclick = useSuggestion;
 inp.addEventListener("input", grow);
 inp.addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit(); }
+  else if ((e.key === "Tab" || e.key === "ArrowRight") && !e.shiftKey && suggested && inp.value === "") { e.preventDefault(); useSuggestion(); }
   else if (e.key === "ArrowUp" && !inp.value.includes("\n") && hist.length && (inp.value === "" || hpos >= 0)) {
-    hpos = hpos < 0 ? hist.length - 1 : Math.max(0, hpos - 1); inp.value = hist[hpos]; e.preventDefault();
+    hpos = hpos < 0 ? hist.length - 1 : Math.max(0, hpos - 1); inp.value = hist[hpos]; showSuggestion(); e.preventDefault();
   } else if (e.key === "ArrowDown" && hpos >= 0) {
-    hpos++; inp.value = hpos < hist.length ? hist[hpos] : ""; if (hpos >= hist.length) hpos = -1; e.preventDefault();
+    hpos++; inp.value = hpos < hist.length ? hist[hpos] : ""; if (hpos >= hist.length) hpos = -1; showSuggestion(); e.preventDefault();
   }
 });
 $("send").onclick = submit;

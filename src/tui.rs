@@ -786,6 +786,8 @@ struct App {
     /// Where the next Tool entry goes: the slot of its streamed draft.
     replace_at: Option<usize>,
     ext_title: Option<(String, String)>,
+    /// What the user might type next, shown in the empty input until they send something.
+    suggestion: Option<String>,
     shown_title: String,
 }
 
@@ -1011,7 +1013,9 @@ impl App {
                 }
                 self.prompt = Some((title, secret, prefix));
             }
+            Ev::Suggest(s) => self.suggestion = s,
             Ev::Clear => {
+                self.suggestion = None;
                 self.topic = None;
                 self.entries.clear();
                 self.trimmed = 0;
@@ -1791,6 +1795,11 @@ impl App {
                 let c = &comps[self.pop_sel.min(comps.len() - 1)];
                 self.accept(c);
             }
+            KeyCode::Tab | KeyCode::Right if self.suggested().is_some() => {
+                let s = self.suggested().unwrap_or_default().to_string();
+                self.hist_pos = None;
+                self.input.set(s);
+            }
             KeyCode::Enter if popup && !alt => {
                 let c = &comps[self.pop_sel.min(comps.len() - 1)];
                 if c.is_cmd {
@@ -2190,13 +2199,25 @@ impl App {
         f.render_widget(Paragraph::new(Line::from(left)), area);
     }
 
+    /// The suggested next message, while the input is free to show and take it.
+    fn suggested(&self) -> Option<&str> {
+        self.suggestion.as_deref().filter(|_| self.input.buf.is_empty() && self.prompt.is_none() && self.ask.is_none())
+    }
+
     /// Wrapped input lines plus the cursor's (row, col).
     fn input_view(&self, width: u16) -> (Vec<Line<'static>>, (usize, usize)) {
         let secret = matches!(self.prompt, Some((_, true, _)));
         let prompt_style = Style::default().fg(tc("accent")).add_modifier(Modifier::BOLD);
         let (mut lines, cursor) = render_buf(&self.input, width, secret, Span::styled("› ", prompt_style), "  ");
         if self.input.buf.is_empty() && self.prompt.is_none() && self.ask.is_none() {
-            lines[0].spans.push(Span::styled("ask anything, or / for commands", Style::default().fg(tc("dim"))));
+            let dim = Style::default().fg(tc("dim"));
+            match self.suggested() {
+                Some(s) => {
+                    lines[0].spans.push(Span::styled(term::clip(s, (width as usize).saturating_sub(9).max(8)), dim.add_modifier(Modifier::ITALIC)));
+                    lines[0].spans.push(Span::styled("  ⇥ tab", dim));
+                }
+                None => lines[0].spans.push(Span::styled("ask anything, or / for commands", dim)),
+            }
         }
         (lines, cursor)
     }
@@ -2432,6 +2453,7 @@ pub fn run(rx: Receiver<Ev>, cmd_tx: Sender<In>, mode: Arc<AtomicU8>, effort: Ar
         topic: None,
         replace_at: None,
         ext_title: None,
+        suggestion: None,
         shown_title: String::new(),
     };
     let mut dirty = true;

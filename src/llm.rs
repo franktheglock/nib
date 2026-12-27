@@ -80,6 +80,8 @@ pub struct Req<'a> {
     pub max_tokens: u64,
     pub web: bool,
     pub no_tools: bool,
+    /// Set for requests nobody is waiting on: give up as soon as this returns true, and don't retry.
+    pub cancel: Option<&'a dyn Fn() -> bool>,
 }
 
 pub fn send(req: &Req, sink: &mut dyn Sink) -> Result<Turn, LlmErr> {
@@ -210,10 +212,12 @@ fn sleep_interruptible(secs: u64) -> bool {
 }
 
 /// Run one streamed request with retries for transient failures (only before any output).
+#[allow(clippy::too_many_arguments)]
 fn stream<T>(
     url: &str,
     headers: &[(String, String)],
     body: String,
+    cancel: Option<&dyn Fn() -> bool>,
     sink: &mut dyn Sink,
     mut on_line: impl FnMut(&str, &mut dyn Sink) -> Result<bool, Attempt>,
     mut finish: impl FnMut() -> T,
@@ -228,7 +232,7 @@ fn stream<T>(
         reset();
         let rx = post_lines(url.to_string(), headers.to_vec(), body.clone());
         let outcome: Result<(), Attempt> = loop {
-            if interrupted() {
+            if interrupted() || cancel.is_some_and(|c| c()) {
                 break Err(Attempt::Stop(LlmErr::Interrupted));
             }
             match rx.recv_timeout(Duration::from_millis(100)) {
@@ -254,7 +258,7 @@ fn stream<T>(
             Ok(()) => return Ok(finish()),
             Err(Attempt::Stop(e)) => return Err(e),
             Err(Attempt::Retry { after, msg }) => {
-                if attempt >= MAX {
+                if attempt >= MAX || cancel.is_some() {
                     return Err(LlmErr::Fatal(msg));
                 }
                 let wait = after.unwrap_or(1 << attempt).min(60);
@@ -492,7 +496,7 @@ fn anthropic(req: &Req, sink: &mut dyn Sink) -> Result<Turn, LlmErr> {
         Ok(false)
     };
 
-    stream(&url, &headers, with_messages(body, req.messages), sink, on_line, || (), || *st.borrow_mut() = St::default())?;
+    stream(&url, &headers, with_messages(body, req.messages), req.cancel, sink, on_line, || (), || *st.borrow_mut() = St::default())?;
     let s = st.into_inner();
     if s.stop.is_none() {
         return Err(LlmErr::Fatal("stream ended early (connection dropped)".into()));
@@ -798,7 +802,7 @@ fn openai(req: &Req, sink: &mut dyn Sink) -> Result<Turn, LlmErr> {
         Ok(false)
     };
     let body = with_messages(body, &OpenAiMessages { system: req.system, messages: req.messages });
-    stream(&url, &headers, body, sink, on_line, || (), || *st.borrow_mut() = St::default())?;
+    stream(&url, &headers, body, req.cancel, sink, on_line, || (), || *st.borrow_mut() = St::default())?;
     sink.block_end();
     let s = st.into_inner();
     let mut content = vec![];

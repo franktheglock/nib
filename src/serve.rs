@@ -37,6 +37,7 @@ struct Hub {
     status: Status,
     busy: Option<String>,
     commands: Vec<(String, String)>,
+    suggestion: Option<String>,
     /// An open permission request (what "always" would allow) and where its answer goes.
     ask: Option<(String, Sender<Option<String>>)>,
 }
@@ -173,7 +174,12 @@ fn on_event(sh: &Shared, ev: Ev) {
         Ev::Clear => {
             h.history.clear();
             h.bytes = 0;
+            h.suggestion = None;
             (json!({"t": "clear"}), false)
+        }
+        Ev::Suggest(s) => {
+            h.suggestion = s.clone();
+            (json!({"t": "suggest", "s": s}), false)
         }
         Ev::TurnEnd(s) => (json!({"t": "turnend", "s": s}), true),
         Ev::Ui(r) => {
@@ -328,6 +334,7 @@ fn events(sh: Arc<Shared>, mut w: TcpStream) {
         push(&sh.status_json(&h));
         push(&json!({"t": "busy", "s": h.busy}));
         push(&json!({"t": "commands", "items": pairs(&h.commands)}));
+        push(&json!({"t": "suggest", "s": h.suggestion}));
         if let Some((always, _)) = &h.ask {
             push(&json!({"t": "ask", "always": always}));
         }
@@ -460,7 +467,7 @@ pub fn run(addr: &str, rx: Receiver<Ev>, cmd_tx: Sender<In>, mode: Arc<AtomicU8>
     println!("(anyone with this link can run commands on this machine as you · Ctrl+C to stop)");
 
     let sh = Arc::new(Shared {
-        hub: Mutex::new(Hub { history: VecDeque::new(), bytes: 0, clients: vec![], status: Status::default(), busy: None, commands: vec![], ask: None }),
+        hub: Mutex::new(Hub { history: VecDeque::new(), bytes: 0, clients: vec![], status: Status::default(), busy: None, commands: vec![], suggestion: None, ask: None }),
         cmd_tx: Mutex::new(Some(cmd_tx)),
         mode,
         effort,

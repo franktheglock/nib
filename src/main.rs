@@ -229,6 +229,7 @@ fn main() {
         price: Default::default(),
         unpriced: 0,
         judge_price: None,
+        suggest_due: false,
         cwd: cwd.clone(),
         cfg,
     };
