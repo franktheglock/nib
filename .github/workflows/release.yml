@@ -17,7 +17,7 @@ jobs:
           - { target: aarch64-unknown-linux-musl, os: ubuntu-latest, zig: true }
           - { target: armv7-unknown-linux-musleabihf, os: ubuntu-latest, zig: true }
           - { target: aarch64-apple-darwin, os: macos-latest }
-          - { target: x86_64-apple-darwin, os: macos-latest }
+          # x86_64-apple-darwin (Intel Mac) is off for now: its build kept the release from finishing
           - { target: x86_64-pc-windows-msvc, os: windows-latest }
           - { target: aarch64-pc-windows-msvc, os: windows-11-arm }
     runs-on: ${{ matrix.os }}
