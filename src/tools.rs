@@ -31,7 +31,7 @@ This machine may be small (e.g. a Raspberry Pi): avoid needlessly heavy commands
         }),
         json!({
             "name": "read_file",
-            "description": "Read a text file with line numbers (cat -n style), or list a directory. Use this rather than cat. \
+            "description": "Read a text file with line numbers (cat -n style), look at an image (PNG, JPEG, GIF, WebP), or list a directory. Use this rather than cat. \
 Reads up to 2000 lines; use offset/limit for large files. Read a file before editing it.",
             "input_schema": {
                 "type": "object",
@@ -370,6 +370,9 @@ pub fn run_process(
 ) -> Result<(String, Option<i32>, bool), String> {
     c.current_dir(cwd).stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
     c.env("GIT_PAGER", "cat").env("PAGER", "cat").env("TERM", "dumb").env("GIT_TERMINAL_PROMPT", "0");
+    if let Some(d) = crate::scratch::dir() {
+        c.env("NIB_SCRATCHPAD", d);
+    }
     for (k, v) in env {
         c.env(k, v);
     }
@@ -587,6 +590,12 @@ fn read_file(cwd: &Path, input: &Value) -> Outcome {
         Ok(b) => b,
         Err(e) => return err(format!("cannot read {}: {e}", path.display())),
     };
+    if let Some((media, _)) = crate::scratch::image_type(&bytes) {
+        // the agent adds the image itself to the result
+        let size = crate::scratch::dimensions(&bytes).map(|(w, h)| format!(", {w}×{h}")).unwrap_or_default();
+        let what = format!("{media}{size}, {} KB", bytes.len().div_ceil(1024));
+        return Outcome { content: format!("{} ({what})", path.display()), is_error: false, summary: what };
+    }
     if bytes.iter().take(8192).any(|b| *b == 0) {
         return err(format!("{} is a binary file ({} bytes)", path.display(), bytes.len()));
     }

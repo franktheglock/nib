@@ -5,7 +5,9 @@ mod config;
 mod ext;
 mod host;
 mod llm;
+mod paste;
 mod pricing;
+mod scratch;
 mod serve;
 mod session;
 mod term;
@@ -223,6 +225,7 @@ fn main() {
         session: Session::new(&cwd_s, &spec),
         last_usage: Default::default(),
         pending: vec![],
+        images: vec![],
         emit: agent::plain_emitter(),
         model_ctx: None,
         ctx_cache: vec![],
@@ -248,6 +251,7 @@ fn main() {
         if let Some(s) = continued {
             agent.session = s;
         }
+        scratch::open(&agent.session.id);
         let Some(p) = prompt else {
             term::error("nothing to do: give a prompt (nib -p \"...\")");
             std::process::exit(2);
@@ -259,11 +263,14 @@ fn main() {
         host.emit("session_start", serde_json::json!({"reason": "startup"}));
         agent.refresh_ctx();
         agent.handle(&p);
+        scratch::close();
         host.stop_all();
         mcp::get().stop_all();
         return;
     }
 
+    scratch::open(&agent.session.id);
+    std::thread::spawn(scratch::clean);
     // Interactive: the agent runs on its own thread and talks to the TUI over channels.
     let (ev_tx, ev_rx) = mpsc::channel();
     host.set_ui(Some(ev_tx.clone()));
@@ -330,5 +337,6 @@ fn main() {
             }
         }
     }
+    scratch::close();
     std::process::exit(0);
 }

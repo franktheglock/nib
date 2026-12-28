@@ -43,6 +43,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/update", "update nib to the latest release"),
     ("/suggest", "suggest your next message after each turn: /suggest on | off"),
     ("/thinking", "show/hide reasoning summaries"),
+    ("/paste", "paste an image or file from the clipboard (ctrl+v); /paste link: send files from another device"),
     ("/init", "create or improve AGENTS.md for this project"),
     ("/help", "commands and keys"),
     ("/exit", "quit"),
@@ -197,6 +198,8 @@ pub struct Agent {
     pub last_usage: Usage,
     pub allow: Vec<String>,
     pub pending: Vec<String>,
+    /// Images mentioned in the message being handled, on their way into the conversation.
+    pub images: Vec<Value>,
     pub emit: Emit,
     pub model_ctx: Option<u64>,
     pub ctx_cache: Vec<(String, u64)>,
@@ -292,6 +295,32 @@ fn push_user(messages: &mut Vec<Value>, blocks: Vec<Value>) {
     messages.push(json!({"role": "user", "content": blocks}));
 }
 
+/// The paths mentioned as `@path` or `@"path with spaces"` at the start of a word.
+fn mentions(text: &str) -> Vec<&str> {
+    let mut out = vec![];
+    let mut rest = text;
+    let mut start = true;
+    while let Some(c) = rest.chars().next() {
+        let after = &rest[c.len_utf8()..];
+        if start && c == '@' {
+            let quoted = after.strip_prefix('"').and_then(|q| q.split_once('"')).filter(|(p, _)| !p.contains('\n'));
+            let (p, next) = quoted.unwrap_or_else(|| {
+                let end = after.find(char::is_whitespace).unwrap_or(after.len());
+                (after[..end].trim_end_matches([',', '.', ')', ':', ';', '?', '!']), &after[end..])
+            });
+            if !p.is_empty() {
+                out.push(p);
+            }
+            rest = next;
+            start = false;
+            continue;
+        }
+        start = c.is_whitespace();
+        rest = after;
+    }
+    out
+}
+
 fn text_block(t: &str) -> Value {
     json!({"type": "text", "text": t})
 }
@@ -353,7 +382,8 @@ const COMPACT_PROMPT: &str = "Your context window is being reset. Write a summar
 const HELP_KEYS: &str = "Keys: enter send · shift+enter / alt+enter / ctrl+j newline · esc interrupt · shift+tab permission mode · ctrl+t thinking effort
       ↑/↓ history · pgup/pgdn or mouse wheel scroll · tab complete, or take the suggested message · ctrl+c clear/quit · ctrl+d quit
       drag to select and copy · ctrl+o (or click) expand folded tool calls · ctrl+l redraw
-Input: @path attaches a file · !cmd runs a shell command (output goes to the agent with your next message)
+Input: ctrl+v (or alt+v, /paste) pastes an image or file, over SSH too · dropping a file on the terminal attaches it
+       @path attaches a file or image · !cmd runs a shell command (output goes to the agent with your next message)
        messages typed while the agent works reach it at its next step (after the current tool call)";
 
 impl Agent {
@@ -538,6 +568,7 @@ impl Agent {
             }
             if !handled {
                 self.send(Ev::User(line.to_string()));
+                crate::INTERRUPT.store(false, Ordering::Relaxed); // it would stop an image being scaled
                 let text = self.expand_mentions(&text);
                 self.turn(&text);
             }
@@ -680,10 +711,9 @@ impl Agent {
         for m in msgs {
             self.send(Ev::User(m.clone()));
             let text = self.expand_mentions(&m);
-            push_user(
-                &mut self.session.messages,
-                vec![text_block(&format!("[The user sent this while you were working. Take it into account from here on.]\n{text}"))],
-            );
+            let mut blocks = std::mem::take(&mut self.images);
+            blocks.push(text_block(&format!("[The user sent this while you were working. Take it into account from here on.]\n{text}")));
+            push_user(&mut self.session.messages, blocks);
         }
     }
 
@@ -823,6 +853,7 @@ impl Agent {
         crate::INTERRUPT.store(false, Ordering::Relaxed);
         h.emit("agent_start", json!({"prompt": user_text}));
         let mut turn_index = 0u32;
+        blocks.append(&mut self.images);
         blocks.push(text_block(user_text));
         push_user(&mut self.session.messages, blocks);
         self.session.save();
@@ -1071,7 +1102,18 @@ impl Agent {
             if crate::INTERRUPT.load(Ordering::Relaxed) {
                 stop_turn = true;
             }
+            let image = (name == "read_file" && !out.is_error)
+                .then(|| tools::resolve(&self.cwd, tools::s(input, "path")))
+                .filter(|p| crate::scratch::is_image(p))
+                .map(|p| crate::scratch::image_block(&p));
+            if let Some(Err(e)) = &image {
+                out.content.push_str(&format!("\n[the image can't be shown: {e}]"));
+            }
+            let text = text_block(&out.content);
             result(out.content, out.is_error);
+            if let (Some(Ok(img)), Some(r)) = (image, results.last_mut()) {
+                r["content"] = json!([text, img]);
+            }
         }
         if stop_turn && crate::INTERRUPT.load(Ordering::Relaxed) {
             self.note(Level::Warn, "⏹ Interrupted.");
@@ -1081,12 +1123,13 @@ impl Agent {
 
     fn permission(&mut self, name: &str, input: &Value) -> Decision {
         let path = tools::resolve(&self.cwd, tools::s(input, "path"));
-        let inside = tools::inside(&self.cwd, &path);
+        let scratch = crate::scratch::contains(&path);
+        let inside = scratch || tools::inside(&self.cwd, &path);
         let needs = match (name, self.mode()) {
             (_, Mode::Yolo) => false,
             ("read_file", _) => !inside,
             ("write_file" | "edit_file", Mode::Edits | Mode::Auto) => !inside,
-            ("write_file" | "edit_file", Mode::Ask) => true,
+            ("write_file" | "edit_file", Mode::Ask) => !scratch,
             ("bash", _) => {
                 let cmd = tools::s(input, "command").trim();
                 let chained = cmd.contains([';', '&', '|', '>', '<', '`', '\n']) || cmd.contains("$(");
@@ -1230,27 +1273,48 @@ impl Agent {
 
     fn expand_mentions(&mut self, text: &str) -> String {
         let mut attachments = String::new();
-        for word in text.split_whitespace() {
-            let Some(p) = word.strip_prefix('@') else { continue };
-            let p = p.trim_end_matches([',', '.', ')', ':', ';', '?', '!']);
-            if p.is_empty() {
-                continue;
+        for p in mentions(text) {
+            let mut path = tools::resolve(&self.cwd, p);
+            if !path.exists() && !p.contains(['/', '\\']) {
+                // something pasted
+                if let Some(d) = crate::scratch::dir() {
+                    path = d.join(p);
+                }
             }
-            let path = tools::resolve(&self.cwd, p);
+            let full = path.display().to_string();
             if path.is_dir() {
-                let out = tools::run("read_file", &json!({ "path": p }), &self.cwd, &mut |_| {});
+                let out = tools::run("read_file", &json!({ "path": full }), &self.cwd, &mut |_| {});
                 attachments.push_str(&format!("\n\n<directory path=\"{p}\">\n{}\n</directory>", out.content));
+            } else if crate::scratch::is_image(&path) {
+                match crate::scratch::image_block(&path) {
+                    Ok(b) => {
+                        self.images.push(b);
+                        self.note(Level::Dim, format!("attached {p}"));
+                        attachments.push_str(&format!("\n\n<file path=\"{full}\">\n(image {} attached to this message)\n</file>", self.images.len()));
+                    }
+                    Err(e) => {
+                        self.note(Level::Warn, format!("@{p}: {e}"));
+                        attachments.push_str(&format!("\n\n<file path=\"{full}\">\n(an image, not shown: {e})\n</file>"));
+                    }
+                }
             } else if let Ok(meta) = std::fs::metadata(&path) {
+                let mut refer = |why: &str| {
+                    attachments.push_str(&format!("\n\n<file path=\"{full}\">\n({why}, {} KB: contents not included, use your tools to look at it)\n</file>", meta.len().div_ceil(1024)));
+                };
                 if meta.len() > 256 * 1024 {
-                    self.note(Level::Warn, format!("@{p} is too large to attach ({} KB); the agent can read it itself", meta.len() / 1024));
+                    refer("a large file");
+                    self.note(Level::Dim, format!("@{p} is too large to include ({} KB); the agent was told where it is", meta.len() / 1024));
                     continue;
                 }
                 match std::fs::read_to_string(&path) {
                     Ok(c) => {
                         self.note(Level::Dim, format!("attached {p} ({} lines)", c.lines().count()));
-                        attachments.push_str(&format!("\n\n<file path=\"{p}\">\n{c}\n</file>"));
+                        attachments.push_str(&format!("\n\n<file path=\"{}\">\n{c}\n</file>", if crate::scratch::contains(&path) { &full } else { p }));
                     }
-                    Err(_) => self.note(Level::Warn, format!("@{p} is not a text file; not attached")),
+                    Err(_) => {
+                        refer("a binary file");
+                        self.note(Level::Dim, format!("@{p} is not a text file; the agent was told where it is"));
+                    }
                 }
             }
         }
@@ -1319,7 +1383,7 @@ impl Agent {
                         }
                     }
                     ("user", "tool_result") => {
-                        let c = b["content"].as_str().unwrap_or("");
+                        let c = b["content"].as_str().or(b["content"][0]["text"].as_str()).unwrap_or("");
                         let first = c.lines().find(|l| !l.trim().is_empty()).unwrap_or("done");
                         let error = b["is_error"].as_bool().unwrap_or(false);
                         self.send(Ev::ToolDone { summary: term::clip(first, 100), error });
@@ -1508,8 +1572,9 @@ impl Agent {
             .unwrap_or_default();
         let args: String = serde_json::to_string_pretty(input).unwrap_or_default().chars().take(6000).collect();
         let msg = format!(
-            "Working directory (the project): {}\nPermission mode: file edits inside the project are already allowed.\n\nThe user's recent messages, oldest first:\n{}\n\nThe agent wants to run this tool call:\nTool: {name}{about}\nInput:\n{args}\n\nReply with only the JSON.",
+            "Working directory (the project): {}\nScratchpad (the agent's own temporary files): {}\nPermission mode: file edits inside the project are already allowed.\n\nThe user's recent messages, oldest first:\n{}\n\nThe agent wants to run this tool call:\nTool: {name}{about}\nInput:\n{args}\n\nReply with only the JSON.",
             self.cwd.display(),
+            crate::scratch::dir().unwrap_or_default().display(),
             asks.iter().map(|a| format!("<message>\n{a}\n</message>")).collect::<Vec<_>>().join("\n"),
         );
         let messages = [json!({"role": "user", "content": msg})];
@@ -2012,6 +2077,9 @@ impl Agent {
                 self.session = Session::new(&self.session.cwd.clone(), &self.spec());
                 self.last_usage = Default::default();
                 self.pending.clear();
+                self.images.clear();
+                crate::scratch::open(&self.session.id);
+                self.refresh_tools();
                 self.send(Ev::Clear);
                 self.note(Level::Dim, "New conversation.");
             }
@@ -2032,6 +2100,8 @@ impl Agent {
                         Ok(s) => {
                             self.session.save();
                             self.session = s;
+                            crate::scratch::open(&self.session.id);
+                            self.refresh_tools();
                             self.last_usage = Default::default();
                             if let Ok((p, m)) = self.cfg.resolve(&self.session.model.clone(), None) {
                                 self.provider = p;
@@ -2046,6 +2116,8 @@ impl Agent {
                     }
                 }
             }
+            // the terminal UI handles this itself
+            "/paste" => self.note(Level::Info, "Paste or drop files on this page, or use the + button."),
             "/usage" => self.plan_usage(),
             "/mcp" => self.mcp(arg),
             "/cost" => {
@@ -2212,7 +2284,12 @@ impl Agent {
         if !extra.is_empty() {
             extra = format!("\n# Notes on extension tools\n{extra}");
         }
-        self.system = format!("{}{}{extra}{}", self.base_system, self.ext.prompt(&self.cwd), crate::mcp::get().prompt());
+        // last, because it differs between conversations and local models reuse a matching prefix
+        let scratch = crate::scratch::dir().map(|d| format!(
+            "\n# Scratchpad\n{} is a private directory for this conversation ($NIB_SCRATCHPAD in commands). Put temporary files there (scripts, logs, downloads, screenshots, notes) instead of in the project or /tmp. write_file, edit_file and read_file work there without asking the user. Files the user pastes are saved there too.\n",
+            d.display()
+        )).unwrap_or_default();
+        self.system = format!("{}{}{extra}{}{scratch}", self.base_system, self.ext.prompt(&self.cwd), crate::mcp::get().prompt());
     }
 
     /// Reload extensions when their files changed (always when `force`), and say what changed.
@@ -2746,6 +2823,7 @@ impl Agent {
             Some(t) => {
                 let prompt = ext::expand(&t, arg);
                 self.send(Ev::User(line.to_string()));
+                crate::INTERRUPT.store(false, Ordering::Relaxed); // it would stop an image being scaled
                 let text = self.expand_mentions(&prompt);
                 self.turn(&text);
             }
@@ -3029,6 +3107,12 @@ pub fn system_prompt(cwd: &std::path::Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mentions_are_found() {
+        assert_eq!(mentions("see @src/a.rs, and (@b) me@x.org @\"my file.png\"! @"), ["src/a.rs", "my file.png"]);
+        assert_eq!(mentions("@a\n@b? @\"open"), ["a", "b", "\"open"]);
+    }
 
     #[test]
     fn auto_mode_verdicts() {

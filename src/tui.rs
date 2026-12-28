@@ -2,6 +2,8 @@
 //! completion, pickers, inline permission prompts and a status bar.
 
 use crate::agent::{Ev, Level, Mode, Status, COMMANDS, EFFORTS};
+use crate::paste::{self, Clip};
+use crate::scratch;
 use crate::host::{self, In, Reply, UiReq};
 use serde_json::{json, Value};
 use crate::term::{self, Md};
@@ -789,6 +791,14 @@ struct App {
     /// What the user might type next, shown in the empty input until they send something.
     suggestion: Option<String>,
     shown_title: String,
+    /// The system clipboard being read, and files sent through the paste page.
+    clip_wait: Option<Receiver<Result<Option<Clip>, String>>>,
+    uploads: (Sender<String>, Receiver<String>),
+    page: Option<paste::Page>,
+    /// Whether the terminal can hand over its clipboard (asked on the first paste).
+    osc_clip: Option<bool>,
+    /// Read the terminal's clipboard after the next draw (it blocks until it has arrived).
+    osc_due: bool,
 }
 
 /// A mouse selection in transcript (row, display column) coordinates; rows count from the top.
@@ -1451,6 +1461,14 @@ impl App {
             self.quit = true;
             return;
         }
+        if let Some(arg) = t.strip_prefix("/paste").filter(|a| a.is_empty() || a.starts_with(' ')) {
+            match arg.trim() {
+                "" => self.paste_clipboard(),
+                "link" => self.paste_link(),
+                _ => self.push(Entry::new(Kind::Note(Level::Error), "use /paste, or /paste link".into())),
+            }
+            return;
+        }
         if self.busy.is_some() && !t.starts_with('/') {
             self.push(Entry::new(Kind::Note(Level::Dim), format!("queued for the agent's next step: {}", term::clip(&t, 80))));
         }
@@ -1592,7 +1610,7 @@ impl App {
                         if !text.is_empty() {
                             osc52(&text);
                             let n = text.chars().count();
-                            self.flash = Some((format!("copied {n} character{}", if n == 1 { "" } else { "s" }), Instant::now()));
+                            self.flash = Some((format!("✓ copied {n} character{} to the clipboard", if n == 1 { "" } else { "s" }), Instant::now()));
                         }
                     }
                 }
@@ -1775,6 +1793,8 @@ impl App {
                     self.interrupt();
                 }
             }
+            // alt+v for terminals that keep ctrl+v to themselves
+            KeyCode::Char('v') if ctrl || alt => self.paste_clipboard(),
             KeyCode::Char('t') if ctrl => {
                 // takes effect from the next request, even mid-turn
                 let e = (self.effort.load(Ordering::Relaxed) + 1) % EFFORTS.len() as u8;
@@ -1924,6 +1944,145 @@ impl App {
             return;
         }
         self.input.insert(&s);
+    }
+
+    // ------------------------------------------------------------ clipboard & files
+
+    /// Text pasted by the terminal. Dropping a file on a terminal pastes its path.
+    fn on_paste(&mut self, s: String) {
+        if self.picker.is_some() || self.prompt.is_some() || self.ask.is_some() || !self.comps.is_empty() || !self.dialogs.is_empty() {
+            return self.paste(s);
+        }
+        if s.is_empty() {
+            // some terminals send an empty paste when the clipboard holds an image
+            return self.paste_clipboard();
+        }
+        let paths = paste::dropped(&s);
+        let command = self.input.buf.starts_with(['!', '/']); // there a path is just a path
+        if !command && !paths.is_empty() {
+            if paths.iter().all(|p| p.is_file()) {
+                return self.attach(&paths);
+            }
+            let named = |p: &PathBuf| p.extension().is_some() || p.to_string_lossy().contains(":\\");
+            if paste::over_ssh() && self.input.buf.is_empty() && paths.iter().all(|p| !p.exists() && named(p)) {
+                self.push(Entry::new(Kind::Note(Level::Dim), "That path isn't on this machine. If it's a file on your computer, /paste link gives you a page to send it from.".into()));
+            }
+        }
+        self.paste(s);
+    }
+
+    /// Mention files in the message. Images are copied right away, since a screenshot
+    /// dragged from its preview is gone moments later.
+    fn attach(&mut self, paths: &[PathBuf]) {
+        for p in paths {
+            if scratch::is_image(p) {
+                let name = p.file_name().unwrap_or_default().to_string_lossy();
+                match std::fs::read(p).map_err(|e| e.to_string()).and_then(|b| scratch::save(&name, &b)) {
+                    Ok(n) => self.mention(&n),
+                    Err(e) => self.push(Entry::new(Kind::Note(Level::Error), format!("{}: {e}", p.display()))),
+                }
+            } else {
+                self.mention(&p.display().to_string());
+            }
+        }
+    }
+
+    fn mention(&mut self, path: &str) {
+        let m = if path.contains(char::is_whitespace) { format!("@\"{path}\" ") } else { format!("@{path} ") };
+        if self.ask.is_some() || self.prompt.is_some() {
+            // the message is put aside while the input is used for something else
+            let s = self.stash.get_or_insert_default();
+            if !s.is_empty() && !s.ends_with(char::is_whitespace) {
+                s.push(' ');
+            }
+            s.push_str(&m);
+            return;
+        }
+        if !self.input.buf[..self.input.cur].is_empty() && !self.input.buf[..self.input.cur].ends_with(char::is_whitespace) {
+            self.input.insert(" ");
+        }
+        self.input.insert(&m);
+        self.pop_dismissed = false;
+    }
+
+    /// Ctrl+V: the clipboard of the machine the user is at, however nib can get to it.
+    fn paste_clipboard(&mut self) {
+        if self.clip_wait.is_some() {
+            return;
+        }
+        if paste::has_desktop() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || tx.send(paste::system()));
+            self.clip_wait = Some(rx);
+            return;
+        }
+        if *self.osc_clip.get_or_insert_with(paste::terminal_supported) {
+            self.osc_due = true;
+            self.flash = Some(("reading the clipboard… (your terminal may ask you to allow it)".into(), Instant::now()));
+            return;
+        }
+        self.paste_link();
+    }
+
+    fn paste_terminal(&mut self) {
+        self.osc_due = false;
+        let r = paste::terminal();
+        self.flash = None;
+        // over SSH, copied files are on the user's computer, out of the terminal's reach
+        if matches!(r, Ok(Some(Clip::Files(_)))) && paste::over_ssh() {
+            self.push(Entry::new(Kind::Note(Level::Dim), "The clipboard has files from your computer, which the terminal can't send.".into()));
+            return self.paste_link();
+        }
+        self.got_clip(r);
+    }
+
+    fn got_clip(&mut self, r: Result<Option<Clip>, String>) {
+        let flash = |s: &str| Some((s.to_string(), Instant::now()));
+        match r {
+            Ok(Some(Clip::Text(s))) => self.paste(s),
+            Ok(Some(_)) if self.prompt.is_some() => self.flash = flash("only text can be pasted here"),
+            Ok(Some(Clip::Image(b))) => match scratch::save("image.png", &b) {
+                Ok(n) => self.mention(&n),
+                Err(e) => self.push(Entry::new(Kind::Note(Level::Error), e)),
+            },
+            Ok(Some(Clip::Files(f))) => self.attach(&f),
+            Ok(None) => self.flash = flash("nothing to paste in the clipboard"),
+            Err(e) => self.push(Entry::new(Kind::Note(Level::Warn), format!("Can't paste: {e}. /paste link works from any browser."))),
+        }
+    }
+
+    /// Show a link to a page that takes files, for terminals that can't pass them on.
+    fn paste_link(&mut self) {
+        if !self.page.as_ref().is_some_and(|p| p.renew()) {
+            match paste::Page::open(self.uploads.0.clone()) {
+                Ok(p) => self.page = Some(p),
+                Err(e) => return self.push(Entry::new(Kind::Note(Level::Error), format!("can't open a paste page: {e}"))),
+            }
+        }
+        let msg = self.page.as_ref().map(|p| p.message()).unwrap_or_default();
+        self.push(Entry::new(Kind::Note(Level::Info), msg));
+        self.scroll = 0;
+    }
+
+    /// Take in what arrived from the clipboard or the paste page.
+    fn poll_paste(&mut self) -> bool {
+        let mut any = false;
+        while let Ok(name) = self.uploads.1.try_recv() {
+            self.mention(&name);
+            any = true;
+        }
+        if let Some(rx) = &self.clip_wait {
+            match rx.try_recv() {
+                Ok(r) => {
+                    self.clip_wait = None;
+                    self.got_clip(r);
+                    any = true;
+                }
+                Err(TryRecvError::Disconnected) => self.clip_wait = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        any
     }
 
     // ------------------------------------------------------------ drawing
@@ -2143,11 +2302,11 @@ impl App {
             }
             Line::from(spans)
         } else if let Some((msg, _)) = &self.flash {
-            Line::from(Span::styled(format!(" ✓ {msg} to the clipboard"), Style::default().fg(tc("success"))))
+            Line::from(Span::styled(format!(" {msg}"), Style::default().fg(tc("success"))))
         } else if self.ctrl_c {
             Line::from(Span::styled(" press ctrl+c again to quit", Style::default().fg(tc("warning"))))
         } else {
-            Line::from(Span::styled(" / commands · @ files · ! shell · shift+tab mode · ctrl+t effort · ctrl+o tools", dim))
+            Line::from(Span::styled(" / commands · @ files · ctrl+v paste · ! shell · shift+tab mode · ctrl+t effort · ctrl+o tools", dim))
         };
         f.render_widget(Paragraph::new(line), area);
     }
@@ -2455,6 +2614,11 @@ pub fn run(rx: Receiver<Ev>, cmd_tx: Sender<In>, mode: Arc<AtomicU8>, effort: Ar
         ext_title: None,
         suggestion: None,
         shown_title: String::new(),
+        clip_wait: None,
+        uploads: std::sync::mpsc::channel(),
+        page: None,
+        osc_clip: None,
+        osc_due: false,
     };
     let mut dirty = true;
     let mut last_draw = Instant::now();
@@ -2485,6 +2649,9 @@ pub fn run(rx: Receiver<Ev>, cmd_tx: Sender<In>, mode: Arc<AtomicU8>, effort: Ar
                 dirty = true;
             }
             if app.busy.is_some() && last_draw.elapsed() >= Duration::from_millis(100) {
+                dirty = true;
+            }
+            if app.poll_paste() {
                 dirty = true;
             }
             if app.poll_autocomplete() {
@@ -2518,11 +2685,16 @@ pub fn run(rx: Receiver<Ev>, cmd_tx: Sender<In>, mode: Arc<AtomicU8>, effort: Ar
                 last_draw = Instant::now();
                 dirty = false;
             }
+            if app.osc_due {
+                app.paste_terminal();
+                dirty = true;
+                continue;
+            }
             if event::poll(Duration::from_millis(30))? {
                 loop {
                     match event::read()? {
                         Event::Key(k) if k.kind != KeyEventKind::Release => app.on_key(k),
-                        Event::Paste(s) => app.paste(s),
+                        Event::Paste(s) => app.on_paste(s),
                         Event::Mouse(m) => app.on_mouse(m),
                         Event::Resize(w, h) => host::get().resized(w, h),
                         _ => {}

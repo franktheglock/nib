@@ -26,6 +26,8 @@ const PAGE: &str = include_str!("serve.html");
 /// Replay buffer budget (approximate bytes of event text).
 const HISTORY_BYTES: usize = 2 << 20;
 const MAX_BODY: usize = 1 << 20;
+/// Largest file that can be uploaded.
+const MAX_UPLOAD: usize = 32 << 20;
 const MAX_CLIENTS: usize = 16;
 
 struct Hub {
@@ -227,14 +229,15 @@ fn on_event(sh: &Shared, ev: Ev) {
 
 // ---------------------------------------------------------------- HTTP
 
-struct Req {
-    method: String,
-    path: String,
-    query: String,
-    body: Vec<u8>,
+pub struct Req {
+    pub method: String,
+    pub path: String,
+    pub query: String,
+    pub body: Vec<u8>,
+    pub authed: bool,
 }
 
-fn read_req(s: &mut BufReader<TcpStream>) -> Option<Req> {
+fn read_req(s: &mut BufReader<TcpStream>, token: &str) -> Option<Req> {
     let mut line = String::new();
     s.read_line(&mut line).ok()?;
     let mut parts = line.split_whitespace();
@@ -261,23 +264,24 @@ fn read_req(s: &mut BufReader<TcpStream>) -> Option<Req> {
             }
         }
     }
-    if len > MAX_BODY {
+    let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+    let authed = param(query, "t").is_some_and(|t| same(&t, token));
+    if len > if authed && path == "/upload" { MAX_UPLOAD } else { MAX_BODY } {
         return None;
     }
     let mut body = vec![0; len];
     s.read_exact(&mut body).ok()?;
-    let (path, query) = target.split_once('?').unwrap_or((&target, ""));
-    Some(Req { method, path: path.to_string(), query: query.to_string(), body })
+    Some(Req { method, path: path.to_string(), query: query.to_string(), body, authed })
 }
 
-fn param(query: &str, key: &str) -> Option<String> {
+pub fn param(query: &str, key: &str) -> Option<String> {
     query.split('&').find_map(|kv| {
         let (k, v) = kv.split_once('=')?;
         (k == key).then(|| v.to_string())
     })
 }
 
-fn respond(s: &mut TcpStream, code: &str, ctype: &str, body: &[u8]) {
+pub fn respond(s: &mut TcpStream, code: &str, ctype: &str, body: &[u8]) {
     let head = format!(
         "HTTP/1.1 {code}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
         body.len()
@@ -290,13 +294,16 @@ fn same(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-fn handle(sh: Arc<Shared>, stream: TcpStream) {
+/// Read a request from a new connection; returns it and where the response goes.
+pub fn accept(stream: TcpStream, token: &str) -> Option<(Req, TcpStream)> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
-    let Ok(read_half) = stream.try_clone() else { return };
-    let mut r = BufReader::new(read_half);
-    let mut w = stream;
-    let Some(req) = read_req(&mut r) else { return };
-    let authed = param(&req.query, "t").is_some_and(|t| same(&t, &sh.token));
+    let mut r = BufReader::new(stream.try_clone().ok()?);
+    Some((read_req(&mut r, token)?, stream))
+}
+
+fn handle(sh: Arc<Shared>, stream: TcpStream) {
+    let Some((req, mut w)) = accept(stream, &sh.token) else { return };
+    let authed = req.authed;
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/") if authed => respond(&mut w, "200 OK", "text/html; charset=utf-8", PAGE.as_bytes()),
         ("GET", "/") => respond(&mut w, "403 Forbidden", "text/plain", b"nib: open the link nib printed (it carries the access token)\n"),
@@ -306,7 +313,10 @@ fn handle(sh: Arc<Shared>, stream: TcpStream) {
             input(&sh, &v);
             respond(&mut w, "204 No Content", "text/plain", b"");
         }
-        (_, "/events" | "/in") => respond(&mut w, "403 Forbidden", "text/plain", b"bad token\n"),
+        ("POST", "/upload") if authed => {
+            crate::paste::upload(&mut w, &req.query, &req.body);
+        }
+        (_, "/events" | "/in" | "/upload") => respond(&mut w, "403 Forbidden", "text/plain", b"bad token\n"),
         _ => respond(&mut w, "404 Not Found", "text/plain", b"not found\n"),
     }
 }
@@ -428,6 +438,18 @@ fn token() -> String {
             return t.to_string();
         }
     }
+    let t = random_token();
+    let _ = std::fs::create_dir_all(crate::config::config_dir());
+    let _ = std::fs::write(&path, &t);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    t
+}
+
+pub fn random_token() -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     let mut seed = [0u8; 32];
@@ -439,19 +461,11 @@ fn token() -> String {
     // RandomState is seeded from the OS on every platform
     let rs = std::collections::hash_map::RandomState::new();
     h.update(std::hash::BuildHasher::hash_one(&rs, 0u8).to_le_bytes());
-    let t: String = h.finalize().iter().take(12).map(|b| format!("{b:02x}")).collect();
-    let _ = std::fs::create_dir_all(crate::config::config_dir());
-    let _ = std::fs::write(&path, &t);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
-    t
+    h.finalize().iter().take(12).map(|b| format!("{b:02x}")).collect()
 }
 
 /// This machine's address on the LAN (no packet is sent).
-fn lan_ip() -> Option<String> {
+pub fn lan_ip() -> Option<String> {
     let s = UdpSocket::bind("0.0.0.0:0").ok()?;
     s.connect("192.0.2.1:9").ok()?;
     Some(s.local_addr().ok()?.ip().to_string())

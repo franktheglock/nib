@@ -61,6 +61,7 @@ works and `?` while it waits for you. Set `"terminal_title": false` in `config.j
 | ↑ / ↓ | history (persists) · pgup/pgdn or mouse wheel scroll |
 | drag | select transcript text; it's copied to your clipboard on release (OSC 52: works over SSH in Windows Terminal, iTerm2, kitty, WezTerm, Ghostty, foot, Alacritty; tmux needs `set -g set-clipboard on`). Shift+drag uses the terminal's own selection instead |
 | ctrl+o | expand / collapse folded tool calls (or click the `▸ N tool calls` line) |
+| ctrl+v (or alt+v, `/paste`) | paste an image or file from the clipboard, over SSH too (see below) |
 | ctrl+l | redraw the screen |
 | tab | complete `/commands` and `@paths`; on an empty input, take the suggested message (→ works too) |
 
@@ -76,12 +77,34 @@ its answer, a run of two or more tool calls folds into one `▸ 3 tool calls: ba
 Commands run without a terminal, so anything that would prompt (git credentials, ssh, sudo) fails
 straight away instead of hanging.
 
-`@path` attaches a file, `!cmd` runs a shell command yourself and hands the output to the agent with
+`@path` attaches a file or image (`@"path with spaces"` works too), `!cmd` runs a shell command yourself and hands the output to the agent with
 your next message. You can keep typing while the agent works: a message reaches the model at its next step (right after the
 current tool call finishes), not after the whole turn. Commands typed meanwhile run when the turn ends.
 
+**Pasting images and files.** Press ctrl+v (alt+v if your terminal keeps ctrl+v for itself), or drop a file on the
+terminal. What you paste shows up as `@image.png` in your message. How it gets there depends on where nib runs:
+
+- **On your own machine**, nib reads the system clipboard. Linux needs `wl-clipboard` or `xclip`.
+- **Over SSH in a terminal with kitty's clipboard protocol** (OSC 5522), ctrl+v reads your computer's clipboard through the
+  terminal, which may ask you to allow it. This doesn't work inside tmux.
+- **Over SSH in any other terminal**, nib shows a link. Open it on your computer or phone and paste, drop or pick files
+  there; they land in your message. If your browser can't reach the machine, nib also gives you the `ssh -L` command that
+  makes it work. `/paste link` shows the link any time. The page can only send files (up to 32 MB each) to nib, needs the
+  token in the link, and closes 15 minutes after its last use. It's plain HTTP, so use the `ssh -L` route on networks
+  you don't trust.
+
+The web UI (`--serve`) takes pasted and dropped files too, and has a + button. Images can be PNG, JPEG, GIF or WebP. nib scales
+big ones down if ImageMagick, ffmpeg or (on macOS) sips is there. The model can also open images itself with `read_file`. If
+a model can't see images, nib tells you and sends the conversation without them. Other binary files aren't put in the message;
+the agent is told where they are.
+
+**Scratchpad.** Each conversation has a private directory, `~/.local/share/nib/scratch/<conversation>/`, for what you paste and for
+the agent's temporary files, so they stay out of your project. The agent's file tools work there without asking; commands get its
+path as `$NIB_SCRATCHPAD`. It's deleted once the conversation hasn't been used for 30 days.
+
 | Command | |
 |---|---|
+| `/paste [link]` | paste an image or file from the clipboard; `link` shows a page to send files from another device |
 | `/connect host:port [name]` | add a llama.cpp / Ollama / LM Studio / vLLM server, then pick a model |
 | `/login [provider] [key]` | sign in: pick **Subscription** or **API key** (any provider, including a llama.cpp/Ollama server started with an API key); keys are validated and stored in `~/.config/nib/credentials.json`, mode 600 · `/logout` |
 | `/model [provider:model]` | model picker (shows context size and which llama.cpp models are loaded), or switch directly |

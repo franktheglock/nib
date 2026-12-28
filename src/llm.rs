@@ -98,15 +98,39 @@ pub fn send(req: &Req, sink: &mut dyn Sink) -> Result<Turn, LlmErr> {
 
 fn send_inner(req: &Req, sink: &mut dyn Sink) -> Result<Turn, LlmErr> {
     let t0 = std::time::Instant::now();
-    let mut turn = match req.provider.kind {
-        Kind::Anthropic => anthropic(req, sink),
-        Kind::OpenAi => openai(req, sink),
-    }?;
+    let go = |hide: bool, sink: &mut dyn Sink| match req.provider.kind {
+        Kind::Anthropic => anthropic(req, hide, sink),
+        Kind::OpenAi => openai(req, hide, sink),
+    };
+    // Images stay in the conversation, so a model that refuses them would refuse every request
+    // from then on: leave them out for it instead.
+    static BLIND: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(vec![]);
+    let spec = format!("{}:{}", req.provider.name, req.model);
+    let images = crate::scratch::has_images(req.messages);
+    let hide = images && BLIND.lock().unwrap().contains(&spec);
+    let mut res = go(hide, sink);
+    if let Err(LlmErr::Fatal(m)) = &res {
+        if images && !hide && image_refused(m) {
+            sink.notice(&format!("the images were refused ({}); sending without them", crate::term::clip(m, 160)));
+            // Claude models can all see, so there it's about these particular images
+            if req.provider.kind == Kind::OpenAi {
+                BLIND.lock().unwrap().push(spec);
+            }
+            res = go(true, sink);
+        }
+    }
+    let mut turn = res?;
     // llama.cpp reports exact prompt-processing + generation time; otherwise use wall time.
     if turn.usage.secs <= 0.0 {
         turn.usage.secs = t0.elapsed().as_secs_f64();
     }
     Ok(turn)
+}
+
+/// Whether an error on a request with images is about the images.
+fn image_refused(msg: &str) -> bool {
+    let m = msg.to_lowercase();
+    ["image", "vision", "multimodal", "mmproj", "must be a string"].iter().any(|w| m.contains(w))
 }
 
 // ---------------------------------------------------------------- transport
@@ -258,7 +282,8 @@ fn stream<T>(
             Ok(()) => return Ok(finish()),
             Err(Attempt::Stop(e)) => return Err(e),
             Err(Attempt::Retry { after, msg }) => {
-                if attempt >= MAX || cancel.is_some() {
+                // llama.cpp reports a model without vision as a server error; retrying won't help
+                if attempt >= MAX || cancel.is_some() || msg.contains("image input is not supported") {
                     return Err(LlmErr::Fatal(msg));
                 }
                 let wait = after.unwrap_or(1 << attempt).min(60);
@@ -318,7 +343,7 @@ fn anthropic_base(p: &Provider) -> String {
     p.base_url.clone()
 }
 
-fn anthropic(req: &Req, sink: &mut dyn Sink) -> Result<Turn, LlmErr> {
+fn anthropic(req: &Req, hide_images: bool, sink: &mut dyn Sink) -> Result<Turn, LlmErr> {
     let modern = claude_modern(req.model);
     let mut tools: Vec<Value> = req
         .tools
@@ -496,7 +521,7 @@ fn anthropic(req: &Req, sink: &mut dyn Sink) -> Result<Turn, LlmErr> {
         Ok(false)
     };
 
-    stream(&url, &headers, with_messages(body, req.messages), req.cancel, sink, on_line, || (), || *st.borrow_mut() = St::default())?;
+    stream(&url, &headers, with_messages(body, &AnthropicMessages { messages: req.messages, hide_images }), req.cancel, sink, on_line, || (), || *st.borrow_mut() = St::default())?;
     let s = st.into_inner();
     if s.stop.is_none() {
         return Err(LlmErr::Fatal("stream ended early (connection dropped)".into()));
@@ -519,6 +544,19 @@ fn anthropic(req: &Req, sink: &mut dyn Sink) -> Result<Turn, LlmErr> {
     };
     let content = strip_before_fallback(s.blocks.into_iter().filter(|b| !b.is_null()).collect());
     Ok(Turn { content, stop, usage: s.usage, model: s.model, invalid: s.invalid })
+}
+
+/// The conversation as stored, with the images read in one message at a time.
+struct AnthropicMessages<'a> {
+    messages: &'a [Value],
+    hide_images: bool,
+}
+
+impl serde::Serialize for AnthropicMessages<'_> {
+    fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+        let l = crate::scratch::Loader::new(self.messages, self.hide_images);
+        ser.collect_seq(self.messages.iter().map(|m| l.load(m)))
+    }
 }
 
 fn append(block: &mut Value, key: &str, s: &str) {
@@ -576,6 +614,7 @@ fn strip_before_fallback(blocks: Vec<Value>) -> Vec<Value> {
 struct OpenAiMessages<'a> {
     system: &'a str,
     messages: &'a [Value],
+    hide_images: bool,
 }
 
 impl serde::Serialize for OpenAiMessages<'_> {
@@ -583,8 +622,9 @@ impl serde::Serialize for OpenAiMessages<'_> {
         use serde::ser::SerializeSeq;
         let mut seq = ser.serialize_seq(None)?;
         seq.serialize_element(&json!({"role": "system", "content": self.system}))?;
+        let l = crate::scratch::Loader::new(self.messages, self.hide_images);
         for m in self.messages {
-            for x in translate_message(m) {
+            for x in translate_message(&l.load(m)) {
                 seq.serialize_element(&x)?;
             }
         }
@@ -594,7 +634,7 @@ impl serde::Serialize for OpenAiMessages<'_> {
 
 #[cfg(test)]
 fn to_openai_messages(system: &str, messages: &[Value]) -> Vec<Value> {
-    serde_json::from_str(&serde_json::to_string(&OpenAiMessages { system, messages }).unwrap()).unwrap()
+    serde_json::from_str(&serde_json::to_string(&OpenAiMessages { system, messages, hide_images: false }).unwrap()).unwrap()
 }
 
 fn translate_message(m: &Value) -> Vec<Value> {
@@ -630,6 +670,12 @@ fn translate_message(m: &Value) -> Vec<Value> {
             out.push(msg);
         } else {
             let mut text = String::new();
+            let mut images = vec![];
+            let mut image = |b: &Value| {
+                if let (Some(t), Some(d)) = (b["source"]["media_type"].as_str(), b["source"]["data"].as_str()) {
+                    images.push(json!({"type": "image_url", "image_url": {"url": format!("data:{t};base64,{d}")}}));
+                }
+            };
             for b in blocks {
                 match b["type"].as_str().unwrap_or("") {
                     "tool_result" => {
@@ -639,6 +685,8 @@ fn translate_message(m: &Value) -> Vec<Value> {
                             _ => String::new(),
                         };
                         out.push(json!({"role": "tool", "tool_call_id": b["tool_use_id"], "content": content}));
+                        // tool messages are text only: the images follow in a user message
+                        b["content"].as_array().into_iter().flatten().for_each(&mut image);
                     }
                     "text" => {
                         if !text.is_empty() {
@@ -646,10 +694,17 @@ fn translate_message(m: &Value) -> Vec<Value> {
                         }
                         text.push_str(b["text"].as_str().unwrap_or(""));
                     }
+                    "image" => image(b),
                     _ => {}
                 }
             }
-            if !text.is_empty() {
+            if !images.is_empty() {
+                if text.is_empty() {
+                    text.push_str("[The image from the tool result above.]");
+                }
+                images.push(json!({"type": "text", "text": text}));
+                out.push(json!({"role": "user", "content": images}));
+            } else if !text.is_empty() {
                 out.push(json!({"role": "user", "content": text}));
             }
         }
@@ -657,7 +712,7 @@ fn translate_message(m: &Value) -> Vec<Value> {
     out
 }
 
-fn openai(req: &Req, sink: &mut dyn Sink) -> Result<Turn, LlmErr> {
+fn openai(req: &Req, hide_images: bool, sink: &mut dyn Sink) -> Result<Turn, LlmErr> {
     let p = req.provider;
     let tools: Vec<Value> = req
         .tools
@@ -801,7 +856,7 @@ fn openai(req: &Req, sink: &mut dyn Sink) -> Result<Turn, LlmErr> {
         }
         Ok(false)
     };
-    let body = with_messages(body, &OpenAiMessages { system: req.system, messages: req.messages });
+    let body = with_messages(body, &OpenAiMessages { system: req.system, messages: req.messages, hide_images });
     stream(&url, &headers, body, req.cancel, sink, on_line, || (), || *st.borrow_mut() = St::default())?;
     sink.block_end();
     let s = st.into_inner();
@@ -930,7 +985,18 @@ mod tests {
             json!({"role": "tool", "tool_call_id": "t1", "content": "a.txt"}),
             json!({"role": "user", "content": "next"}),
         ]);
-        let body = with_messages(json!({"model": "m"}), &OpenAiMessages { system: "s", messages: &msgs[..1] });
+        let img = json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}});
+        let url = json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}});
+        let out = to_openai_messages("", &[
+            json!({"role": "user", "content": [img, {"type": "text", "text": "what's this?"}]}),
+            json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "text", "text": "shot.png"}, img]}]}),
+        ]);
+        assert_eq!(out[1..], [
+            json!({"role": "user", "content": [url, {"type": "text", "text": "what's this?"}]}),
+            json!({"role": "tool", "tool_call_id": "t1", "content": "shot.png"}),
+            json!({"role": "user", "content": [url, {"type": "text", "text": "[The image from the tool result above.]"}]}),
+        ]);
+        let body = with_messages(json!({"model": "m"}), &OpenAiMessages { system: "s", messages: &msgs[..1], hide_images: false });
         assert_eq!(serde_json::from_str::<Value>(&body).unwrap(),
             json!({"model": "m", "messages": [{"role": "system", "content": "s"}, {"role": "user", "content": "hi"}]}));
     }

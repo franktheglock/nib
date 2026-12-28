@@ -118,6 +118,8 @@ textarea:focus, input:focus { outline: 2px solid var(--accent); outline-offset: 
   <div id="busy"><span class="spin"></span><span id="busyl"></span></div>
   <div class="row">
     <textarea id="in" rows="1" placeholder="Message nib, or /command" autofocus></textarea>
+    <button class="btn" id="attach" title="attach files (or paste or drop them)" aria-label="Attach files">+</button>
+    <input type="file" id="files" multiple hidden>
     <button class="btn" id="use" title="use the suggested message (Tab)" hidden>Use ⇥</button>
     <button class="btn danger" id="stop" hidden>Stop</button>
     <button class="btn primary" id="send">Send</button>
@@ -388,6 +390,26 @@ function showSuggestion() { inp.placeholder = suggested || PLACEHOLDER; $("use")
 function useSuggestion() { inp.value = suggested; grow(); inp.focus(); }
 $("use").onclick = useSuggestion;
 inp.addEventListener("input", grow);
+// Files land in nib's scratchpad; the message mentions them as @name.
+async function attach(files) {
+  for (const f of files) {
+    try {
+      if (f.size > 32 << 20) throw new Error("larger than 32 MB");
+      const r = await fetch(`/upload?t=${encodeURIComponent(T)}&name=${encodeURIComponent(f.name)}`, { method: "POST", body: f });
+      const v = await r.json();
+      if (!r.ok) throw new Error(v.error);
+      const at = inp.selectionStart, sp = at && !/\s/.test(inp.value[at - 1]) ? " " : "";
+      inp.setRangeText(`${sp}@${v.name} `, at, inp.selectionEnd, "end");
+      grow();
+    } catch (e) { add("note error", esc(`couldn't attach ${f.name}: ${e.message}`)); bottom(); }
+  }
+  inp.focus();
+}
+document.addEventListener("paste", (e) => { if (e.clipboardData.files.length) { e.preventDefault(); attach([...e.clipboardData.files]); } });
+document.addEventListener("dragover", (e) => { if (e.dataTransfer.types.includes("Files")) e.preventDefault(); });
+document.addEventListener("drop", (e) => { if (e.dataTransfer.files.length) { e.preventDefault(); attach([...e.dataTransfer.files]); } });
+$("attach").onclick = () => $("files").click();
+$("files").onchange = () => { attach([...$("files").files]); $("files").value = ""; };
 inp.addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit(); }
   else if ((e.key === "Tab" || e.key === "ArrowRight") && !e.shiftKey && suggested && inp.value === "") { e.preventDefault(); useSuggestion(); }
